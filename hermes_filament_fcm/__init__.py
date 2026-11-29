@@ -85,7 +85,7 @@ _DEFAULT_MCP_URL = "https://api.filament.dm/mcp/agents"
 
 _MANIFEST_PATH = Path(__file__).parent / "tool_manifest.json"
 
-with open(_MANIFEST_PATH) as _f:
+with open(_MANIFEST_PATH, encoding="utf-8") as _f:
     _STATIC_TOOLS: list[dict] = json.load(_f)
 
 

@@ -129,6 +129,8 @@ def _git(git_exe: str, target: Path, *args: str) -> subprocess.CompletedProcess:
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=GIT_PULL_TIMEOUT_SECONDS,
         cwd=str(target),
     )
@@ -255,6 +257,8 @@ def git_pull(root: Path | None = None) -> tuple[bool, str]:
             check=False,  # a failed pull is a message to the principal, not a raise
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=GIT_PULL_TIMEOUT_SECONDS,
             cwd=str(target),
         )
@@ -281,7 +285,7 @@ def version_on_disk(root: Path | None = None) -> str | None:
     """
     try:
         return version_from_pyproject(
-            ((root or plugin_root()) / "pyproject.toml").read_text()
+            ((root or plugin_root()) / "pyproject.toml").read_text(encoding="utf-8")
         )
     except Exception:
         return None

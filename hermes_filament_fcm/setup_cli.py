@@ -190,11 +190,13 @@ def _enable_plugin() -> None:
 
     if not config_path.exists():
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(f"plugins:\n  enabled:\n  - {PLUGIN_ID}\n")
+        config_path.write_text(
+            f"plugins:\n  enabled:\n  - {PLUGIN_ID}\n", encoding="utf-8"
+        )
         print_info(f"Created {config_path} with {PLUGIN_ID} enabled")
         return
 
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         config = yaml.safe_load(f) or {}
 
     plugins = config.setdefault("plugins", {})
@@ -208,7 +210,7 @@ def _enable_plugin() -> None:
         return
 
     plugins["enabled"] = migrated
-    with open(config_path, "w") as f:
+    with open(config_path, "w", encoding="utf-8") as f:
         yaml.safe_dump(config, f, default_flow_style=False)
 
     if LEGACY_PLUGIN_ID in enabled:
@@ -254,7 +256,7 @@ def seed_display_defaults(*, announce: bool = True) -> list[str]:
     config_path = _find_hermes_home() / "config.yaml"
     config: dict = {}
     if config_path.exists():
-        with open(config_path) as f:
+        with open(config_path, encoding="utf-8") as f:
             config = yaml.safe_load(f) or {}
 
     display = _subdict(config, "display")
@@ -269,7 +271,7 @@ def seed_display_defaults(*, announce: bool = True) -> list[str]:
     display.update(missing)
     ours.update(missing_ours)
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(config_path, "w") as f:
+    with open(config_path, "w", encoding="utf-8") as f:
         yaml.safe_dump(config, f, default_flow_style=False)
     if announce:
         print_info(f"Set chat display defaults in {config_path}")
@@ -770,6 +772,8 @@ def _ps_field(pid: int, field: str) -> str:
             ["ps", "-o", field, "-p", str(pid)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
             stdin=subprocess.DEVNULL,
@@ -895,6 +899,8 @@ def _running_gateway_pid() -> int | None:
             [*_hermes_argv(), "gateway", "status"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
             stdin=subprocess.DEVNULL,
@@ -967,6 +973,8 @@ def _ensure_gateway(
                 [*hermes, *args],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
                 **detached,
