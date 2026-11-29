@@ -1,17 +1,18 @@
-"""The ``poll_work`` transport: inbound work by long poll instead of FCM.
+"""The ``poll_work`` transport: how inbound work reaches the agent.
 
-Opt-in with ``FILAMENT_TRANSPORT=poll``. The plugin calls the ``poll_work``
-MCP tool in a loop forever: the call blocks server-side until there is work or
+The plugin calls the ``poll_work`` MCP tool in a loop for as long as the
+gateway runs: the call blocks server-side until there is work or
 ``wait_seconds`` pass, so the next call goes out the moment the previous one
-returns. No Firebase project, push registration or MCS connection is
-involved, which is what makes local and staging servers work without the
-FILAMENT_FIREBASE_* settings.
+returns. Nothing else delivers work, and nothing beyond the agent token is
+needed to receive it, so local and staging servers work as production does.
 
 The server's contract (synapse ``agents_mcp/tools_poll.py``):
 
 - ``work`` items are grouped by the place a reply goes and have a ``kind``:
-  ``message`` (``messages``: the same rows ``get_recent_messages`` returns),
-  ``reaction`` (``reactions``), ``invite`` and ``vouch`` (a loop to accept).
+  ``message`` (``messages``: the same rows ``get_recent_messages`` returns,
+  polls and rechats included) and ``reaction`` (``reactions``). Servers from
+  before the server joined agents to rooms and accepted their vouches itself
+  also hand over ``invite`` and ``vouch`` items (a loop to accept).
 - ``cursor`` acknowledges: passing a delivery's cursor on the next poll
   finishes that delivery's work, and omitting it does the same from the
   server's saved position. Work a poll hands over stays unfinished until a
@@ -19,18 +20,38 @@ The server's contract (synapse ``agents_mcp/tools_poll.py``):
   poll passing the cursor from *before* a delivery gets that delivery's
   unfinished work back. That is how work a draining gateway could not run
   reaches the next one (see ``PollLoop``).
+- ``wait_seconds`` defaults to 30 and may go up to 280; 30 stays under the
+  60-second request timeout of the proxies in between.
+- ``busy`` (from servers that cap the polls an agent may hold open) means the
+  poll was not served: neither the cursor nor anything else was looked at, so
+  the loop keeps its cursor and polls again after ``next_poll_ms``.
 - ``reply_with`` names the tool and target a reply must use, or is null where
-  the agent may not answer. The adapter keeps routing replies the way it does
-  for pushes; the server enforces the same rules on the tools it calls.
+  the agent may not answer at all (a listen-only channel, a mention-only one
+  where nothing mentions it). The adapter runs no turn for a null one; for
+  the rest it keeps routing replies its own way (``send``), and the server
+  enforces the same rules on the tools it calls.
 
-Each item is turned into the dataclass the FCM path already produces
-(``PushMessage``, ``ReactionMessage``, ``InviteMessage``, ``VouchMessage``),
-so the wake gate, trust zones, slash commands and the hello run unchanged. A
-poll row lacks some of what a push carried — the room's name, the sender's
-display name, whether the room is a DM — unless the server puts them on
-the item (filament-dm/synapse#1156; ``room_info``). For an older server the
-adapter fills them from ``get_channel_details`` (``RoomInfo`` here), cached
-per room.
+How this loop acknowledges differs from a client that waits for each turn.
+Hermes runs turns in the background (``handle_message`` returns before the
+model does), so the next poll goes out while the turns of the last one run,
+and passes that poll's cursor, which finishes its work on the server. Every
+item is therefore acknowledged by the next poll whether its turn answers,
+stays silent or fails, and the loop sends no ``ack`` list of its own: a turn
+that decides not to answer needs nothing more. A failed turn is not offered
+again. The one exception is a gateway that is draining (see ``PollLoop``).
+
+Each message or reaction becomes a ``PushMessage`` or ``ReactionMessage``
+(named after the server's push actions, which are what poll_work reads), so
+the wake gate, trust zones, slash commands and the hello run on them. An item
+carries the room's name, the sender's display name and whether the room is a
+DM on current servers (``room_info``); for an older server the adapter fills
+them from ``get_channel_details`` (``RoomInfo`` here), cached per room.
+
+Fields of a response the loop does not use: ``truncated`` (more work waits;
+the next poll gets it anyway), ``acknowledged`` (the count of an ``ack`` list
+this loop never sends), ``server_time``, and ``settings`` (the agent's
+current settings, for agents that read nothing else; the adapter syncs its
+own config document instead).
 
 Stdlib-only; the tool call, the dispatcher and the sleep are injected, so the
 whole loop is unit-tested standalone in ``tests/test_poll_transport.py``.
@@ -40,6 +61,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -47,12 +69,9 @@ from typing import Any
 
 logger = logging.getLogger("gateway.filament_fcm")
 
-TRANSPORT_ENV = "FILAMENT_TRANSPORT"
-TRANSPORT_FCM = "fcm"
-TRANSPORT_POLL = "poll"
-
-# The server's default and the longest a reverse proxy reliably lets a request
-# sit; it allows up to 60. The client's read timeout (70 s) must exceed it.
+# The server's default, and under the 60-second request timeout of the
+# proxies between here and there; the server allows up to 280. The poll
+# client's read timeout (filament_api) must exceed it.
 DEFAULT_WAIT_SECONDS = 30
 DEFAULT_MAX_ITEMS = 10
 
@@ -60,8 +79,10 @@ _BACKOFF_FIRST_S = 1.0
 _BACKOFF_MAX_S = 60.0
 # Consecutive failures before one is logged as a warning (then every tenth).
 _WARN_AFTER_FAILURES = 3
+# How long a ``busy`` answer that names no wait holds the next poll.
+_BUSY_DEFAULT_S = 1.0
 
-# How often a loop held by a draining gateway looks again. The gateway's
+# How long a loop held by a draining gateway looks again. The gateway's
 # disconnect() cancels it; this only bounds how long a drain that ends
 # without a disconnect leaves it idle.
 _HOLD_S = 1.0
@@ -69,10 +90,49 @@ _HOLD_S = 1.0
 _EVERYONE = re.compile(r"(?<![\w@])@(room|everyone|here)\b", re.I)
 
 
-def transport_from_env(environ: Any) -> str:
-    """``poll`` when FILAMENT_TRANSPORT says so, else ``fcm`` (the default)."""
-    value = str(environ.get(TRANSPORT_ENV) or "").strip().lower()
-    return TRANSPORT_POLL if value == TRANSPORT_POLL else TRANSPORT_FCM
+@dataclass
+class PushMessage:
+    """One message row of a work item, as the adapter's handlers take it."""
+
+    event_id: str
+    room_id: str
+    room_name: str
+    sender: str
+    sender_display_name: str
+    body: str
+    is_direct: bool
+    thread_id: str | None  # thread root event ID, or None for main timeline
+    is_mention: bool  # server flagged this as an @-mention of the agent
+    is_everyone_mention: bool  # @everyone / @here
+    raw: dict  # {"poll_work": the row}
+    # False for a message with no text of its own (an attachment without a
+    # caption), so the adapter says something arrived even when it cannot
+    # describe it.
+    has_content: bool = True
+    # The group (loop) the channel belongs to, when the server knows it.
+    loop_name: str | None = None
+    # Server facts that spare a fetch; None when the server did not say.
+    # has_media: the event carries an attachment. sender_is_agent: the sender
+    # is a bot user. media: the attachment descriptors themselves.
+    has_media: bool | None = None
+    sender_is_agent: bool | None = None
+    media: list | None = None
+
+
+@dataclass
+class ReactionMessage:
+    """One reaction row of a work item: a possible wake-up signal."""
+
+    event_id: str  # the reaction event's own id (used for dedup)
+    room_id: str
+    room_name: str
+    sender: str  # the reactor's id
+    sender_display_name: str
+    key: str  # the emoji
+    target_event_id: str  # the message that was reacted to
+    is_direct: bool
+    thread_id: str | None
+    raw: dict  # {"poll_work": the row}
 
 
 def everyone_mentioned(body: str) -> bool:
@@ -92,8 +152,8 @@ class PollItem:
     channel_id: str = ""
     thread_id: str | None = None
     is_backchannel: bool = False
-    # What a push said about the room and senders, from servers that send
-    # it (filament-dm/synapse#1156); None from older ones. See room_info.
+    # The room and its senders, from servers that describe them
+    # (filament-dm/synapse#1156); None from older ones. See room_info.
     is_direct: bool | None = None
     channel_name: str | None = None
     loop_name: str | None = None
@@ -103,6 +163,10 @@ class PollItem:
     loop_id: str = ""
     name: str | None = None
     sender: str = ""  # who invited or vouched
+    # Where a reply goes, as the server named it. False only when the server
+    # said null: the agent may not answer here, so no turn runs. An item from
+    # a server that sends no reply_with at all stays answerable.
+    answerable: bool = True
 
 
 def room_info(item: PollItem) -> RoomInfo | None:
@@ -126,6 +190,8 @@ class PollResponse:
     work: list[PollItem]
     cursor: str | None
     next_poll_ms: int = 0
+    # The server did not serve this poll (too many open for this agent).
+    busy: bool = False
 
 
 def _str(value: Any) -> str:
@@ -154,6 +220,9 @@ def parse_item(raw: Any) -> PollItem | None:
             return None
         is_direct = raw.get("is_direct")
         names = raw.get("sender_names")
+        # The tool and arguments themselves are not used: the adapter routes
+        # its replies through send() (see the module docstring).
+        answerable = not ("reply_with" in raw and raw["reply_with"] is None)
         return PollItem(
             kind=kind,
             raw=raw,
@@ -170,6 +239,7 @@ def parse_item(raw: Any) -> PollItem | None:
             ),
             messages=rows if kind == "message" else [],
             reactions=rows if kind == "reaction" else [],
+            answerable=answerable,
         )
     if kind in ("invite", "vouch"):
         loop_id = _str(raw.get("loop_id"))
@@ -187,6 +257,14 @@ def parse_item(raw: Any) -> PollItem | None:
 
 def parse_response(data: Any) -> PollResponse | None:
     """A poll_work result, or None when it isn't one."""
+    if isinstance(data, dict) and data.get("busy") is True:
+        next_poll_ms = data.get("next_poll_ms")
+        return PollResponse(
+            work=[],
+            cursor=None,
+            next_poll_ms=next_poll_ms if isinstance(next_poll_ms, int) else 0,
+            busy=True,
+        )
     if not isinstance(data, dict) or not isinstance(data.get("work"), list):
         return None
     work = [item for item in map(parse_item, data["work"]) if item is not None]
@@ -204,7 +282,7 @@ def parse_response(data: Any) -> PollResponse | None:
 
 @dataclass
 class RoomInfo:
-    """What a push said about its room and sender, from get_channel_details."""
+    """A room's name, loop, DM-ness and member names, from get_channel_details."""
 
     name: str = ""
     loop_name: str | None = None
@@ -266,7 +344,11 @@ def classify_error(error: str) -> str:
         or "authentication required" in lowered
     ):
         return "auth"
-    if "unknown tool" in lowered or "method not found" in lowered:
+    if (
+        "unknown tool" in lowered
+        or "tool not found" in lowered
+        or "method not found" in lowered
+    ):
         return "unsupported"
     if "poll_work" in lowered and "not found" in lowered:
         return "unsupported"
@@ -277,10 +359,13 @@ class PollLoop:
     """Call poll_work forever, handing each item to ``dispatch``.
 
     ``dispatch`` must not block on the turn it starts (the adapter schedules
-    it): the next poll goes out as soon as the items are handed over. Errors
-    back off exponentially (1 s doubling to 60 s) and recover on the next
-    good answer; only an auth failure or a server without poll_work ends the
-    loop, by raising ``PollFatal``.
+    it): the next poll goes out as soon as the items are handed over, with
+    the cursor the last answer gave. Errors back off exponentially (1 s
+    doubling to 60 s, jittered so agents that lost the server together do not
+    come back together) and recover on the next good answer; a ``busy``
+    answer waits the ``next_poll_ms`` it names and polls again with the same
+    cursor. Only an auth failure or a server without poll_work ends the loop,
+    by raising ``PollFatal``.
 
     ``admitting`` says whether the gateway still starts turns. A gateway
     stopping or restarting drains first: it refuses every new turn
@@ -308,6 +393,7 @@ class PollLoop:
         cursor: str | None = None,
         admitting: Callable[[], bool] = lambda: True,
         keep_cursor: Callable[[str | None], None] | None = None,
+        jitter: Callable[[], float] = random.random,
     ) -> None:
         self._call = call
         self._dispatch = dispatch
@@ -316,6 +402,7 @@ class PollLoop:
         self._sleep = sleep
         self._admitting = admitting
         self._keep_cursor = keep_cursor
+        self._jitter = jitter
         self.cursor: str | None = cursor
         # The cursor saved for a next gateway, until a poll has used it.
         self._saved_cursor = cursor
@@ -365,11 +452,22 @@ class PollLoop:
                 )
             if kind == "unsupported":
                 raise PollFatal(
-                    f"this Filament server has no poll_work ({reason}); unset "
-                    f"{TRANSPORT_ENV} to use push delivery",
+                    f"this Filament server has no poll_work ({reason}), which "
+                    "this plugin needs to receive messages",
                     retryable=False,
                 )
             await self._back_off(reason)
+            return
+        if response.busy:
+            # Not served: the server looked at neither the cursor nor
+            # anything else, so the next poll sends the same one.
+            self.failures = 0
+            wait = response.next_poll_ms / 1000 or _BUSY_DEFAULT_S
+            logger.info(
+                "filament-fcm: poll_work: the server is busy; polling again in %.1fs",
+                wait,
+            )
+            await self._sleep(min(wait, _BACKOFF_MAX_S))
             return
         if self.failures >= _WARN_AFTER_FAILURES:
             logger.info(
@@ -432,7 +530,9 @@ class PollLoop:
 
     async def _back_off(self, reason: str) -> None:
         self.failures += 1
-        delay = min(_BACKOFF_FIRST_S * 2 ** (self.failures - 1), _BACKOFF_MAX_S)
+        ceiling = min(_BACKOFF_FIRST_S * 2 ** (self.failures - 1), _BACKOFF_MAX_S)
+        # Between half the ceiling and all of it.
+        delay = ceiling * (0.5 + self._jitter() / 2)
         # A dropped connection now and then is the network, not a fault: the
         # retry passes the same cursor, so the server hands the same work
         # again and nothing is lost or doubled. Only a run of failures is

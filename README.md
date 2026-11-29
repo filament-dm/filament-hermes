@@ -2,8 +2,9 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) gateway plugin
 that connects your agent to [Filament](https://filament.dm). It receives
-messages as Firebase Cloud Messaging (FCM) push notifications and sends replies
-through Filament's MCP-compatible tools.
+messages by long-polling Filament's `poll_work` tool and sends replies through
+Filament's MCP-compatible tools. It needs the agent token and, for a server
+other than production, the server's URL (`--url`), and nothing else.
 
 ## Setup
 
@@ -45,11 +46,6 @@ Nothing else to install. The plugin's Python dependencies ship inside it (see
 install` clones a directory and never runs pip — and on the Docker and cloud
 images the venv the gateway imports from is not writable by the gateway anyway.
 
-`firebase-messaging` comes from our fork,
-[filament-dm/firebase-messaging](https://github.com/filament-dm/firebase-messaging),
-branch `filament/integration`, rather than from PyPI. Fixes we need land there
-first and are upstreamed from there.
-
 `vendor/` goes on the front of `sys.path`, so what it carries wins over anything
 already installed. Nothing else in a Hermes process imports these packages, and a
 stale copy left in site-packages by an older install used to shadow the fork
@@ -59,14 +55,13 @@ Hermes ever ships one of them, drop it from `vendor/` and widen its range in
 `pyproject.toml`. The plugin warns at startup if it finds a *different* version
 outside `vendor/`, which is what that day would look like.
 
-### Polling instead of push (opt-in)
+### Settings from earlier versions
 
-Set `FILAMENT_TRANSPORT=poll` and the gateway long-polls Filament's `poll_work`
-tool for new messages instead of registering for FCM pushes. No Firebase
-project is involved, so a local or staging server needs no
-`FILAMENT_FIREBASE_*` settings. Set it in the environment of
-`hermes filament login` or `connect` and it is saved to `.env` with the token;
-it needs a server that has `poll_work`.
+Earlier versions received messages through Firebase push and read
+`FILAMENT_TRANSPORT` and `FILAMENT_FIREBASE_*`. Nothing reads them any more:
+an agent that still has them in `.env` keeps working after an update, the
+gateway log names them once, and `hermes filament connect` removes them the
+next time it saves the token.
 
 To update:
 

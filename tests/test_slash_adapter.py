@@ -27,11 +27,6 @@ _PKG_DIR = Path(__file__).resolve().parent.parent / "hermes_filament_fcm"
 
 
 def _install_stubs() -> None:
-    fb = types.ModuleType("firebase_messaging")
-    fb.FcmPushClient = type("FcmPushClient", (), {})
-    fb.FcmRegisterConfig = type("FcmRegisterConfig", (), {})
-    sys.modules["firebase_messaging"] = fb
-
     agent_pkg = types.ModuleType("agent")
     async_utils = types.ModuleType("agent.async_utils")
     async_utils.safe_schedule_threadsafe = lambda coro, loop, log_message="": None
@@ -93,7 +88,13 @@ def _load_modules():
     pkg = types.ModuleType("hermes_filament_fcm")
     pkg.__path__ = [str(_PKG_DIR)]
     sys.modules["hermes_filament_fcm"] = pkg
-    for name in ("credentials", "fcm_client", "filament_api", "reactive", "adapter"):
+    for name in (
+        "credentials",
+        "poll_transport",
+        "filament_api",
+        "reactive",
+        "adapter",
+    ):
         spec = importlib.util.spec_from_file_location(
             f"hermes_filament_fcm.{name}", _PKG_DIR / f"{name}.py"
         )
@@ -101,12 +102,12 @@ def _load_modules():
         sys.modules[f"hermes_filament_fcm.{name}"] = module
         spec.loader.exec_module(module)
     return (
-        sys.modules["hermes_filament_fcm.fcm_client"],
+        sys.modules["hermes_filament_fcm.poll_transport"],
         sys.modules["hermes_filament_fcm.adapter"],
     )
 
 
-fcm_client, adapter = _load_modules()
+poll_transport, adapter = _load_modules()
 
 _CC_ROOM = "!cc:fil"
 _WELCOME = "!welcome:fil"
@@ -178,7 +179,7 @@ def _make_adapter(tmp_path, monkeypatch, slash_enabled=True):
         )
     api = _FakeFilamentAPI()
     sync = _FakeServerSync()
-    a = adapter.FCMFilamentAdapter(object(), filament_api=api, server_sync=sync)
+    a = adapter.FilamentAdapter(object(), filament_api=api, server_sync=sync)
     a._cc_room_id = _CC_ROOM
     a._owner_id = "@irena:fil"
     dispatched = []
@@ -194,7 +195,7 @@ def _make_adapter(tmp_path, monkeypatch, slash_enabled=True):
 
 
 def _control_msg(body, sender="@irena:fil"):
-    return fcm_client.PushMessage(
+    return poll_transport.PushMessage(
         event_id="$evt",
         room_id=_CC_ROOM,
         room_name="backchannel",
@@ -202,7 +203,6 @@ def _control_msg(body, sender="@irena:fil"):
         sender_display_name="Irena",
         body=body,
         is_direct=True,
-        branch_type="direct_message",
         thread_id=None,
         is_mention=False,
         is_everyone_mention=False,
@@ -211,7 +211,7 @@ def _control_msg(body, sender="@irena:fil"):
 
 
 def _shared_control_msg(body, *, thread_id=None):
-    return fcm_client.PushMessage(
+    return poll_transport.PushMessage(
         event_id="$shared-event",
         room_id=_WELCOME,
         room_name="welcome",
@@ -219,7 +219,6 @@ def _shared_control_msg(body, *, thread_id=None):
         sender_display_name="Irena",
         body=body,
         is_direct=False,
-        branch_type="channel_message",
         thread_id=thread_id,
         is_mention=True,
         is_everyone_mention=False,

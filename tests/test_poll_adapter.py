@@ -1,12 +1,14 @@
-"""The adapter side of the poll_work transport: each poll item reaches the
-handler its FCM push would, carrying what the push said about its room and
-sender; and a polling adapter neither registers with FCM nor asks for the
-FCM-path probe.
+"""The adapter side of the poll_work transport: each poll item reaches its
+handler carrying its room and sender details; an item the agent may not
+answer gets no turn; system rows are skipped; invites and vouches are
+accepted; connect starts the poll loop and nothing else; and a poll loop that
+dies reports a retryable fatal error instead of leaving a deaf gateway.
 
 Loaded standalone with Hermes stubbed, like ``test_first_hello``.
 """
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import sys
@@ -30,11 +32,6 @@ class _MessageEvent:
 
 
 def _install_stubs() -> None:
-    fb = types.ModuleType("firebase_messaging")
-    fb.FcmPushClient = type("FcmPushClient", (), {})
-    fb.FcmRegisterConfig = type("FcmRegisterConfig", (), {})
-    sys.modules["firebase_messaging"] = fb
-
     agent_pkg = types.ModuleType("agent")
     async_utils = types.ModuleType("agent.async_utils")
     async_utils.safe_schedule_threadsafe = lambda coro, loop, log_message="": None
@@ -98,7 +95,13 @@ def _load():
     pkg = types.ModuleType("hermes_filament_fcm")
     pkg.__path__ = [str(_PKG_DIR)]
     sys.modules["hermes_filament_fcm"] = pkg
-    for name in ("credentials", "fcm_client", "filament_api", "reactive", "adapter"):
+    for name in (
+        "credentials",
+        "poll_transport",
+        "filament_api",
+        "reactive",
+        "adapter",
+    ):
         spec = importlib.util.spec_from_file_location(
             f"hermes_filament_fcm.{name}", _PKG_DIR / f"{name}.py"
         )
@@ -110,7 +113,6 @@ def _load():
 
 adapter = _load()
 framing = sys.modules["hermes_filament_fcm.framing"]
-fcm_client = sys.modules["hermes_filament_fcm.fcm_client"]
 poll_transport = sys.modules["hermes_filament_fcm.poll_transport"]
 
 _ROOM = "!room:s"
@@ -146,9 +148,8 @@ def _details(**overrides):
 
 
 def _make(api=None):
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a._filament_api = api or _Api()
-    a._polling = True
     a._room_info = {}
     a.pushed, a.reacted, a.invited, a.vouched, a.scheduled = [], [], [], [], []
 
@@ -158,14 +159,22 @@ def _make(api=None):
     async def handle_reaction(reaction):
         a.reacted.append(reaction)
 
+    async def accept_invite(loop_id, label=None, inviter=None):
+        a.invited.append((loop_id, label, inviter))
+
+    async def accept_vouch(loop_id, label=None, inviter=None):
+        a.vouched.append((loop_id, label, inviter))
+
     a._handle_push_message = handle_push
     a._handle_reaction = handle_reaction
-    a._on_invite = a.invited.append
-    a._on_vouch = a.vouched.append
+    a._accept_invite = accept_invite
+    a._accept_vouch = accept_vouch
 
     def schedule(coro, label="task"):
         a.scheduled.append(label)
-        coro.close()
+        a.pending.append(coro)
+
+    a.pending = []
 
     a._schedule_async = schedule
     return a
@@ -173,6 +182,12 @@ def _make(api=None):
 
 def _item(raw):
     return poll_transport.parse_item(raw)
+
+
+def _drain(a):
+    """Run what dispatch scheduled, as the gateway loop would."""
+    while a.pending:
+        asyncio.run(a.pending.pop(0))
 
 
 def _message(**row):
@@ -194,12 +209,15 @@ def test_message_rows_become_push_messages():
             "kind": "message",
             "channel_id": _ROOM,
             "thread_id": "$root",
-            "messages": [_message(), _message(event_id="$2", body="", media=[{}])],
+            "messages": [
+                _message(),
+                _message(event_id="$2", body="", media=[{"mxc_url": "mxc://s/a"}]),
+            ],
         }
     )
     asyncio.run(a._run_poll_item(item))
     first, second = a.pushed
-    assert isinstance(first, fcm_client.PushMessage)
+    assert isinstance(first, poll_transport.PushMessage)
     assert (first.event_id, first.room_id, first.thread_id) == ("$1", _ROOM, "$root")
     assert first.room_name == "general"
     assert first.loop_name == "Acme"
@@ -207,10 +225,11 @@ def test_message_rows_become_push_messages():
     assert first.is_mention is True
     assert first.sender_is_agent is False
     assert first.is_direct is False
-    assert first.branch_type == "channel_message"
     assert first.has_content is True and first.has_media is False
-    # An uncaptioned attachment: the media note path fetches it.
+    assert first.media == []
+    # An uncaptioned attachment, with the descriptors the note is built from.
     assert second.has_content is False and second.has_media is True
+    assert second.media == [{"mxc_url": "mxc://s/a"}]
     # One details call serves the whole item.
     assert [name for name, _ in a._filament_api.calls] == ["get_channel_details"]
 
@@ -230,7 +249,6 @@ def test_a_dm_guess_routes_like_a_direct_push():
     asyncio.run(a._run_poll_item(item))
     (msg,) = a.pushed
     assert msg.is_direct is True
-    assert msg.branch_type == "direct_message"
     assert msg.room_name == ""
 
 
@@ -278,34 +296,73 @@ def test_reaction_rows_become_reactions():
     )
     asyncio.run(a._run_poll_item(item))
     (reaction,) = a.reacted
-    assert isinstance(reaction, fcm_client.ReactionMessage)
+    assert isinstance(reaction, poll_transport.ReactionMessage)
     assert (reaction.key, reaction.target_event_id) == ("👍", "$1")
     assert reaction.sender_display_name == "Bob"
-    assert reaction.removed is False
 
 
 def test_dispatch_schedules_turns_and_accepts_invites_and_vouches():
     a = _make()
     msg = _item({"kind": "message", "channel_id": _ROOM, "messages": [_message()]})
-    invite = _item({"kind": "invite", "loop_id": "!l:s", "invited_by": "@al:s"})
+    invite = _item(
+        {"kind": "invite", "loop_id": "!l:s", "name": "Acme", "invited_by": "@al:s"}
+    )
     vouch = _item({"kind": "vouch", "loop_id": "!v:s", "vouched_by": "@cy:s"})
     for item in (msg, invite, vouch):
         asyncio.run(a._dispatch_poll_item(item))
-    assert a.scheduled == ["poll message"]
-    ((inv,), (vou,)) = (a.invited, a.vouched)
-    assert isinstance(inv, fcm_client.InviteMessage) and inv.room_id == "!l:s"
-    assert isinstance(vou, fcm_client.VouchMessage) and vou.loop_id == "!v:s"
+    assert a.scheduled == ["poll message", "invite accept", "vouch accept"]
+    _drain(a)
+    assert a.invited == [("!l:s", "Acme", "@al:s")]
+    assert a.vouched == [("!v:s", "!v:s", "@cy:s")]
 
 
-def test_a_polling_adapter_does_not_ask_for_the_push_probe():
+def test_an_item_the_agent_may_not_answer_gets_no_turn():
     a = _make()
-    a._last_probe_request = None
-    asyncio.run(a._maybe_request_probe())
-    assert a._filament_api.calls == []
-    assert a._last_probe_request is None
+    for kind, rows in (("message", "messages"), ("reaction", "reactions")):
+        row = (
+            _message()
+            if kind == "message"
+            else {
+                "event_id": "$r",
+                "sender": "@bob:s",
+                "key": "👍",
+                "target_event_id": "$1",
+            }
+        )
+        item = _item(
+            {"kind": kind, "channel_id": _ROOM, rows: [row], "reply_with": None}
+        )
+        asyncio.run(a._dispatch_poll_item(item))
+    assert a.scheduled == []
+    assert a.pushed == [] and a.reacted == []
 
 
-def test_poll_mode_connect_skips_fcm():
+def test_an_item_from_a_server_without_reply_with_still_runs():
+    a = _make()
+    item = _item({"kind": "message", "channel_id": _ROOM, "messages": [_message()]})
+    asyncio.run(a._dispatch_poll_item(item))
+    assert a.scheduled == ["poll message"]
+    _drain(a)
+    assert [m.event_id for m in a.pushed] == ["$1"]
+
+
+def test_system_rows_are_skipped():
+    a = _make()
+    item = _item(
+        {
+            "kind": "message",
+            "channel_id": _ROOM,
+            "messages": [
+                _message(event_id="$sys", body="", is_system=True),
+                _message(event_id="$2"),
+            ],
+        }
+    )
+    asyncio.run(a._run_poll_item(item))
+    assert [m.event_id for m in a.pushed] == ["$2"]
+
+
+def test_connect_starts_the_poll_loop():
     a = _make()
     a._installation_id = "inst"
     a._gateway_instance_id = "gw"
@@ -319,15 +376,12 @@ def test_poll_mode_connect_skips_fcm():
     async def nothing(*_a, **_k):
         return None
 
-    async def fcm(*_a, **_k):
-        raise AssertionError("FCM stage ran in poll mode")
+    async def vouches(*_a, **_k):
+        steps.append("vouches")
 
     a._initialize_api = ok
-    a._register_fcm = fcm
-    a._register_pusher = fcm
-    a._start_listener = fcm
     a._start_polling = lambda: steps.append("poll")
-    a._accept_pending_vouches = nothing
+    a._accept_pending_vouches = vouches
     a._announce_completed_upgrade = nothing
     a._mark_connected = lambda: steps.append("connected")
     a._start_update_check = lambda: None
@@ -336,7 +390,147 @@ def test_poll_mode_connect_skips_fcm():
     a._server_config = types.SimpleNamespace(sync=nothing, maybe_report_tools=nothing)
     adapter._seed_display_defaults = lambda: None
     assert asyncio.run(a._connect_attempt(False, "conn")) is True
-    assert steps == ["poll", "connected"]
+    assert steps == ["poll", "vouches", "connected"]
+    # The sweep just ran, so the heartbeat's first one waits its interval.
+    assert a._last_pending_sweep is not None
+
+
+def _loop_that(monkeypatch, fails_with):
+    class _Loop:
+        def __init__(self, call, dispatch, **kwargs):
+            pass
+
+        async def run(self):
+            raise fails_with
+
+    monkeypatch.setattr(poll_transport, "PollLoop", _Loop)
+
+
+def _fatal_recorder(a, tmp_path):
+    credentials = sys.modules["hermes_filament_fcm.credentials"]
+    a._credentials = credentials.CredentialStore(str(tmp_path))
+    a._user_id = "@agent:s"
+    a.fatal, a.notified = [], []
+
+    def set_fatal(code, message, *, retryable):
+        a.fatal.append((code, retryable))
+
+    async def notify():
+        a.notified.append(True)
+
+    a._set_fatal_error = set_fatal
+    a._notify_fatal_error = notify
+
+
+def test_a_poll_loop_that_dies_reports_a_retryable_fatal_error(tmp_path, monkeypatch):
+    a = _make()
+    _fatal_recorder(a, tmp_path)
+    _loop_that(monkeypatch, RuntimeError("boom"))
+    asyncio.run(a._run_poll_loop())
+    assert a.fatal == [("poll_loop_died", True)]
+    assert a.notified == [True]
+
+
+def test_poll_fatal_keeps_its_own_retryability(tmp_path, monkeypatch):
+    a = _make()
+    _fatal_recorder(a, tmp_path)
+    _loop_that(monkeypatch, poll_transport.PollFatal("no poll_work", retryable=False))
+    asyncio.run(a._run_poll_loop())
+    assert a.fatal == [("poll_failed", False)]
+
+
+def test_a_cancelled_poll_loop_reports_nothing(tmp_path, monkeypatch):
+    a = _make()
+    _fatal_recorder(a, tmp_path)
+    _loop_that(monkeypatch, asyncio.CancelledError())
+    with contextlib.suppress(asyncio.CancelledError):
+        asyncio.run(a._run_poll_loop())
+    assert a.fatal == []
+
+
+# ── pending invites and vouches ─────────────────────────────────────
+
+
+class _SweepApi:
+    """list_pending_invites / list_vouches answers, counted."""
+
+    def __init__(self, invites, vouches):
+        self.answers = {"list_pending_invites": invites, "list_vouches": vouches}
+        self.calls = []
+
+    async def _answer(self, name):
+        self.calls.append(name)
+        return self.answers[name]
+
+    async def list_pending_invites(self):
+        return await self._answer("list_pending_invites")
+
+    async def list_vouches(self):
+        return await self._answer("list_vouches")
+
+    @staticmethod
+    def parse_tool_result(result):
+        return adapter.FilamentAPI.parse_tool_result(result)
+
+
+def _tool_text(data):
+    return {"result": {"content": [{"type": "text", "text": json.dumps(data)}]}}
+
+
+_UNKNOWN = {"error": {"code": -32601, "message": "Unknown tool: list_vouches"}}
+
+
+def _sweeper(api):
+    a = _make()
+    a._filament_api = api
+    a._invite_tools_gone = a._vouch_tools_gone = False
+    a._last_pending_sweep = None
+    return a
+
+
+def test_the_sweep_accepts_what_is_pending():
+    api = _SweepApi(
+        _tool_text({"rooms": [{"room_id": "!l:s"}]}),
+        _tool_text({"vouches": [{"loop_id": "!v:s"}]}),
+    )
+    a = _sweeper(api)
+    asyncio.run(a._maybe_sweep_pending())
+    assert [loop for loop, _, _ in a.invited] == ["!l:s"]
+    assert [loop for loop, _, _ in a.vouched] == ["!v:s"]
+
+
+def test_the_sweep_waits_its_interval():
+    api = _SweepApi(_tool_text({"rooms": []}), _tool_text({"vouches": []}))
+    a = _sweeper(api)
+    asyncio.run(a._maybe_sweep_pending())
+    asyncio.run(a._maybe_sweep_pending())
+    assert api.calls == ["list_pending_invites", "list_vouches"]
+
+
+def test_a_server_without_the_tools_is_not_asked_again():
+    api = _SweepApi(_UNKNOWN, _UNKNOWN)
+    a = _sweeper(api)
+    asyncio.run(a._accept_pending_invites())
+    asyncio.run(a._accept_pending_vouches())
+    asyncio.run(a._accept_pending_invites())
+    asyncio.run(a._accept_pending_vouches())
+    assert api.calls == ["list_pending_invites", "list_vouches"]
+    assert a._invite_tools_gone and a._vouch_tools_gone
+
+
+def test_an_accepted_invite_checks_the_servers_answer():
+    class _InviteApi:
+        def __init__(self, answer):
+            self.answer = answer
+
+        async def accept_invite(self, loop_id):
+            return self.answer
+
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
+    a._filament_api = _InviteApi({"error": {"code": -32602, "message": "nope"}})
+    assert asyncio.run(a._accept_invite("!l:s")) is False
+    a._filament_api = _InviteApi(_tool_text({"ok": True}))
+    assert asyncio.run(a._accept_invite("!l:s")) is True
 
 
 def test_server_described_items_skip_the_room_lookup():
@@ -413,3 +607,19 @@ def test_a_cursor_left_for_another_agent_is_dropped(tmp_path):
     assert store.load_poll_cursor("@agent:s") is None
     assert not (tmp_path / "poll_cursor.json").exists()
     store.clear_poll_cursor()  # missing is fine
+
+
+def test_the_model_never_sees_the_transport_tools():
+    """A poll_work call by the model would take work the loop never sees and
+    finish it on the server; __init__ needs Hermes, so read its table by AST."""
+    import ast  # noqa: PLC0415
+
+    tree = ast.parse((_PKG_DIR / "__init__.py").read_text())
+    (table,) = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign)
+        and getattr(node.target, "id", None) == "BLOCKED_TOOLS"
+    ]
+    blocked = {key.value for key in table.keys}
+    assert {"poll_work", "get_wake_url", "register_push_token"} <= blocked

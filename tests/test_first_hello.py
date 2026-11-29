@@ -35,11 +35,6 @@ class _MessageEvent:
 
 
 def _install_stubs() -> None:
-    fb = types.ModuleType("firebase_messaging")
-    fb.FcmPushClient = type("FcmPushClient", (), {})
-    fb.FcmRegisterConfig = type("FcmRegisterConfig", (), {})
-    sys.modules["firebase_messaging"] = fb
-
     agent_pkg = types.ModuleType("agent")
     async_utils = types.ModuleType("agent.async_utils")
     async_utils.safe_schedule_threadsafe = lambda coro, loop, log_message="": None
@@ -103,7 +98,13 @@ def _load():
     pkg = types.ModuleType("hermes_filament_fcm")
     pkg.__path__ = [str(_PKG_DIR)]
     sys.modules["hermes_filament_fcm"] = pkg
-    for name in ("credentials", "fcm_client", "filament_api", "reactive", "adapter"):
+    for name in (
+        "credentials",
+        "poll_transport",
+        "filament_api",
+        "reactive",
+        "adapter",
+    ):
         spec = importlib.util.spec_from_file_location(
             f"hermes_filament_fcm.{name}", _PKG_DIR / f"{name}.py"
         )
@@ -138,7 +139,7 @@ class _Flags:
 
 
 def _make(api=None):
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a._filament_api = api or _Api()
     a._cc_room_id = _CC
     a._owner_id = "@owner:server"

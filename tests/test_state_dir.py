@@ -1,7 +1,7 @@
 """Tests for the per-profile state directory resolution and migration.
 
 ``default_state_dir`` keys the plugin state off HERMES_HOME so every Hermes
-profile — each its own HERMES_HOME — gets its own FCM identity and stores.
+profile — each its own HERMES_HOME — gets its own state and stores.
 These guard the resolution precedence, the one-time migration of the legacy
 ``~/.hermes/filament-fcm`` directory (root profile only — a named profile
 must never adopt the root profile's identity), and that ``reactive``'s
@@ -50,19 +50,19 @@ def test_hermes_home_set_uses_per_home_dir(tmp_path, monkeypatch):
 
 
 def test_root_profile_migrates_legacy_dir(tmp_path, monkeypatch):
-    """An upgraded root-profile install keeps its FCM identity: the legacy
+    """An upgraded root-profile install keeps its state: the legacy
     ``~/.hermes/filament-fcm`` is renamed into ``$HERMES_HOME/filament-fcm``."""
     monkeypatch.delenv("FILAMENT_FCM_CREDENTIALS_DIR", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "data"))
     legacy = tmp_path / ".hermes" / "filament-fcm"
     legacy.mkdir(parents=True)
-    (legacy / "fcm_credentials.json").write_text("{}")
+    (legacy / "connection.json").write_text("{}")
 
     resolved = credentials.default_state_dir()
 
     assert resolved == tmp_path / "data" / "filament-fcm"
-    assert (resolved / "fcm_credentials.json").exists()
+    assert (resolved / "connection.json").exists()
     assert not legacy.exists()
 
 
@@ -72,28 +72,28 @@ def test_migration_skipped_when_target_exists(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "data"))
     legacy = tmp_path / ".hermes" / "filament-fcm"
     legacy.mkdir(parents=True)
-    (legacy / "fcm_credentials.json").write_text('{"who": "legacy"}')
+    (legacy / "connection.json").write_text('{"who": "legacy"}')
     target = tmp_path / "data" / "filament-fcm"
     target.mkdir(parents=True)
-    (target / "fcm_credentials.json").write_text('{"who": "current"}')
+    (target / "connection.json").write_text('{"who": "current"}')
 
     resolved = credentials.default_state_dir()
 
     assert resolved == target
-    assert (target / "fcm_credentials.json").read_text() == '{"who": "current"}'
+    assert (target / "connection.json").read_text() == '{"who": "current"}'
     assert legacy.exists()
 
 
 def test_named_profile_never_adopts_legacy_identity(tmp_path, monkeypatch):
-    """A HERMES_HOME under profiles/ is a different agent: it must register
-    fresh, not steal the root profile's FCM registration and instructions."""
+    """A HERMES_HOME under profiles/ is a different agent: it must start
+    fresh, not take the root profile's connection record and instructions."""
     monkeypatch.delenv("FILAMENT_FCM_CREDENTIALS_DIR", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     profile_home = tmp_path / ".hermes" / "profiles" / "scout"
     monkeypatch.setenv("HERMES_HOME", str(profile_home))
     legacy = tmp_path / ".hermes" / "filament-fcm"
     legacy.mkdir(parents=True)
-    (legacy / "fcm_credentials.json").write_text("{}")
+    (legacy / "connection.json").write_text("{}")
 
     resolved = credentials.default_state_dir()
 
@@ -121,9 +121,15 @@ def test_credential_store_uses_resolved_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "data"))
     store = credentials.CredentialStore()
-    store.save_fcm_credentials({"gcm": {"token": "t"}})
-    expected = tmp_path / "data" / "filament-fcm" / "fcm_credentials.json"
+    store.save_connection("@agent:s", "https://x/mcp/agents", "hash")
+    expected = tmp_path / "data" / "filament-fcm" / "connection.json"
     assert expected.exists()
+
+
+def test_installation_id_persists_across_store_instances(tmp_path):
+    first = credentials.CredentialStore(str(tmp_path)).load_or_create_installation_id()
+    again = credentials.CredentialStore(str(tmp_path)).load_or_create_installation_id()
+    assert first == again and first.startswith("inst_")
 
 
 def test_failed_migration_stays_on_legacy_and_reactive_converges(tmp_path, monkeypatch):
@@ -158,7 +164,7 @@ def test_successful_migration_leaves_a_marker(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "data"))
     legacy = tmp_path / ".hermes" / "filament-fcm"
     legacy.mkdir(parents=True)
-    (legacy / "fcm_credentials.json").write_text("{}")
+    (legacy / "connection.json").write_text("{}")
 
     resolved = credentials.default_state_dir()
 

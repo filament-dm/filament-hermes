@@ -52,7 +52,7 @@ def test_a_config_without_the_setting_is_left_alone(monkeypatch):
 
 def test_the_adapter_applies_it_before_hermes_reads_its_config():
     source = (Path(adapter.__file__)).read_text(encoding="utf-8")
-    init = source[source.index("class FCMFilamentAdapter") :]
+    init = source[source.index("class FilamentAdapter") :]
     init = init[init.index("def __init__") :]
     assert init.index("_quiet_gateway_notices(config)") < init.index(
         "super().__init__(config"

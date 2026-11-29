@@ -1,19 +1,18 @@
-"""FCM-based Filament platform adapter for Hermes.
+"""Filament platform adapter for Hermes.
 
-Receives messages via Firebase Cloud Messaging push notifications.
-Sends responses via Filament MCP tools over HTTP.
+Receives work by long-polling Filament's ``poll_work`` MCP tool
+(poll_transport.py) and sends responses through Filament's MCP tools over
+HTTP.
 
-The agent never speaks a chat protocol directly — it sees structured push
-payloads and interacts through a controlled API surface.
+The agent never speaks a chat protocol directly — it sees structured work
+items and interacts through a controlled API surface.
 
 Requires a pre-generated MCP token (FILAMENT_MCP_TOKEN). See README.md
 for how to generate one using the RFC 8693 token exchange endpoint.
 
 Startup is staged:
-  1. initialize_api  — connect to Filament MCP endpoint with the provided token
-  2. register_fcm    — FCM checkin + registration → FCM token
-  3. register_pusher — register FCM token with the Filament server (via MCP tool)
-  4. start_listener  — open persistent MCS connection for push reception
+  1. initialize_api — connect to Filament MCP endpoint with the provided token
+  2. start_polling  — the poll_work loop, plus the presence heartbeat
 """
 
 import asyncio
@@ -50,14 +49,6 @@ from . import (
 )
 from ._version import PLUGIN_VERSION, is_newer
 from .credentials import CredentialStore
-from .fcm_client import (
-    FCMConfig,
-    FilamentFCMClient,
-    InviteMessage,
-    PushMessage,
-    ReactionMessage,
-    VouchMessage,
-)
 from .filament_api import FilamentAPI
 from .observability import (
     bound_context,
@@ -66,6 +57,7 @@ from .observability import (
     get_logger,
     new_id,
 )
+from .poll_transport import PushMessage, ReactionMessage
 from .profile_env import setting
 from .reactive import (
     BREADCRUMB_LIMIT,
@@ -206,10 +198,11 @@ _LOOK_AROUND_DELAY_S = 5.0
 # How long a room's details (name, loop, member names) serve poll_work rows.
 _ROOM_INFO_TTL_S = 300.0
 
-# How often the gateway asks to be probed. Long relative to the 20s heartbeat:
-# this is a reachability check, not a presence one, and each probe costs a push
-# to the machine hosting the agent.
-_PROBE_REQUEST_INTERVAL_S = 600
+# How often the heartbeat also sweeps pending invites and vouches. A server
+# that still leaves accepting them to the agent hands them over as poll items
+# as well; the sweep catches any that arrived some other way, and those of a
+# server that hands over neither.
+_PENDING_SWEEP_INTERVAL_S = 600
 
 
 # ENG-429: the JSON-RPC error code agents_mcp returns while an agent is reserved
@@ -313,6 +306,11 @@ def _tool_failure(result: Any) -> str | None:
     return None
 
 
+def _is_unknown_tool(error: str | None) -> bool:
+    """Whether a tool error says the server has no such tool."""
+    return bool(error) and poll_transport.classify_error(error) == "unsupported"
+
+
 def _registry_toolset_tools(toolset: str) -> list[str]:
     """Live tool names of a registered Hermes toolset — the lookup
     ``CapabilityPolicyStore.resolve`` uses to expand ``mcp:<server>``
@@ -409,8 +407,8 @@ def _metadata_value(metadata: Any, key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-class FCMFilamentAdapter(BasePlatformAdapter):
-    """Filament gateway adapter using FCM push for message reception."""
+class FilamentAdapter(BasePlatformAdapter):
+    """Filament gateway adapter: work by poll_work, replies by MCP tools."""
 
     def __init__(
         self,
@@ -495,38 +493,30 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         self._filament_api = filament_api
         status_publisher.set_api(filament_api)
 
-        # Shared credential store (for FCM credentials only).
+        # The plugin's per-profile state directory (connection record, poll
+        # cursor, update and upgrade markers).
         self._credentials = CredentialStore()
 
-        # How inbound work arrives: FCM push (the default) or the poll_work
-        # long poll (FILAMENT_TRANSPORT=poll; see poll_transport.py). Read
-        # once: switching transports takes a gateway restart.
-        self._polling = (
-            poll_transport.transport_from_env(
-                {poll_transport.TRANSPORT_ENV: setting(poll_transport.TRANSPORT_ENV)}
-            )
-            == poll_transport.TRANSPORT_POLL
-        )
+        # The poll_work loop (see poll_transport.py), started in connect().
         self._poll_task: asyncio.Task | None = None
-        # room id → (RoomInfo, monotonic fetch time): what a push said about
-        # its room and sender, for poll rows that don't say it.
+        # room id → (RoomInfo, monotonic fetch time): a room's name, loop and
+        # member names, for poll items from servers that don't carry them.
         self._room_info: dict[str, tuple[poll_transport.RoomInfo, float]] = {}
 
         # Runtime state (populated during connect stages).
-        self._fcm_client: FilamentFCMClient | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._update_check_task: asyncio.Task | None = None
-        # When we last asked the server to probe our push path. None means
-        # never, so the first heartbeat tick after connect probes immediately
-        # and a reconnect gets a fresh reading rather than inheriting the old
-        # one. Declared here, not created on first use: it is read on the
-        # heartbeat path every tick.
-        self._last_probe_request: float | None = None
+        # When pending invites and vouches were last swept (connect sweeps
+        # both; the heartbeat repeats it every _PENDING_SWEEP_INTERVAL_S). The
+        # server tools a sweep uses are gone from current servers, so each
+        # stops being called once the server says it does not know it.
+        self._last_pending_sweep: float | None = None
+        self._invite_tools_gone = False
+        self._vouch_tools_gone = False
         self._update_checker = UpdateChecker(self._credentials)
         self._pending_upgrade = PendingUpgradeStore(self._credentials)
-        # The gateway's event loop, captured in connect(). FCM callbacks (which
-        # fire from the firebase-messaging thread) are bridged onto it so all
-        # handling — and the shared httpx client — stay on one loop.
+        # The gateway's event loop, captured in connect(): turns started from
+        # the poll loop are scheduled onto it.
         self._loop: asyncio.AbstractEventLoop | None = None
 
         # Agent identity (populated during Stage 1 via get_self MCP tool).
@@ -542,10 +532,10 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         self._look_around_trigger_id: str | None = None
         self._look_around_posted: bool = False
 
-        # Loops whose vouch is mid-accept. The startup sweep and a live
-        # knock_invite_received push can name the same loop at once (the sweep
-        # now runs with the listener already up), and a duplicate accept_vouch
-        # would knock twice and log a spurious rejection. See _accept_vouch.
+        # Loops whose vouch is mid-accept. A sweep and a poll item can name the
+        # same loop at once (the startup sweep runs with the poll loop already
+        # up), and a duplicate accept_vouch would knock twice and log a
+        # spurious rejection. See _accept_vouch.
         self._vouch_accepts_in_flight: set[str] = set()
 
         # First-contact greeting state (populated during Stage 1). The server
@@ -592,19 +582,18 @@ class FCMFilamentAdapter(BasePlatformAdapter):
 
     @property
     def name(self) -> str:
-        return "Filament (FCM)"
+        return "Filament"
 
     # ── Small helpers ───────────────────────────────────────────────
 
     def _schedule_async(self, coro: Any, label: str = "task") -> None:
-        """Bridge a synchronous FCM callback onto the gateway's event loop.
+        """Run *coro* on the gateway's event loop without waiting for it.
 
-        The firebase-messaging library fires callbacks from its own thread, so we
-        schedule the coroutine onto the gateway loop captured in connect() via
-        the codebase's leak-safe ``safe_schedule_threadsafe`` — the same
-        ``run_coroutine_threadsafe`` pattern the Feishu / Google Chat / Weixin
-        adapters use. Essential so handling — and the shared httpx client — stay
-        on one loop, else ``post()`` raises "bound to a different event loop".
+        The poll loop hands each work item over this way, so the next poll
+        goes out while the item's turn runs. Scheduled onto the loop captured
+        in connect() via the codebase's leak-safe ``safe_schedule_threadsafe``
+        (``run_coroutine_threadsafe``), so handling (and the shared httpx
+        client) stays on that one loop; a failure is logged below.
         """
         fut = safe_schedule_threadsafe(
             coro,
@@ -690,24 +679,27 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         """*msg*'s attachment note (as ``_media_note``) and the media
         descriptors it was built from (``[]`` when none were found).
 
-        The push payload never carries media: an uncaptioned attachment
-        arrives as content=null (has_content False), and a captioned one is
-        indistinguishable from plain text. So for every message that reaches
-        the agent, fetch the event via get_thread and summarize any
-        attachments. When the payload had no content and the lookup can't
-        confirm media (fetch failed, or none found), fall back to a generic
-        non-text notice so the agent at least knows something arrived.
+        A work item's row carries its attachment descriptors (``msg.media``),
+        so the note is built from them with no fetch. A message that does not
+        say (``has_media`` unknown) is fetched via get_thread, and its
+        attachments summarized. When the message had no text and the lookup
+        can't confirm media (fetch failed, or none found), fall back to a
+        generic non-text notice so the agent at least knows something arrived.
 
-        The lookup runs even when the body is empty or whitespace-only: a
-        media message with a blank caption still carries a content dict
-        (has_content True), so skipping empty-body messages would drop its
-        attachment note.
+        A blank or whitespace-only caption still gets its attachment note:
+        the lookup never keys off the body.
         """
         note = None
         media: list = []
         if msg.has_media is False:
             # The server said there is no attachment: nothing to fetch.
             return (None if msg.has_content else framing.NON_TEXT_NOTICE), media
+        if msg.media is not None:
+            media = msg.media
+            note = framing.summarize_media(media, msg.event_id)
+            if note is None and not msg.has_content:
+                return framing.NON_TEXT_NOTICE, media
+            return note, media
         try:
             with bound_context(call_origin="media_lookup"):
                 result = await self._filament_api.get_thread(msg.event_id)
@@ -718,7 +710,7 @@ class FCMFilamentAdapter(BasePlatformAdapter):
                 if root.get("event_id") == msg.event_id:
                     target = root
                 else:
-                    # The pushed message may be a reply inside the thread.
+                    # The message may be a reply inside the thread.
                     for reply in data.get("replies") or []:
                         if (
                             isinstance(reply, dict)
@@ -805,7 +797,7 @@ class FCMFilamentAdapter(BasePlatformAdapter):
     # ── Staged connect ──────────────────────────────────────────────
 
     async def connect(self, is_reconnect: bool = False) -> bool:
-        """Connect via four stages, each idempotent and independently retriable.
+        """Connect in two stages, each idempotent and independently retriable.
 
         ``is_reconnect`` is supplied by the gateway's reconnection watcher (True
         on retries, False on the first connect). We accept it for interface
@@ -827,9 +819,9 @@ class FCMFilamentAdapter(BasePlatformAdapter):
     ) -> bool:
         del is_reconnect
         try:
-            # Capture the gateway's loop so FCM callbacks (fired from the
-            # firebase-messaging thread) can be bridged onto it — keeping all
-            # handling, and the shared httpx client, on a single loop.
+            # Capture the gateway's loop: every turn the poll loop starts is
+            # scheduled onto it, keeping all handling, and the shared httpx
+            # client, on a single loop.
             self._loop = asyncio.get_running_loop()
             logger.info(
                 "filament-fcm: starting connection (url=%s, plugin=v%s)",
@@ -881,22 +873,9 @@ class FCMFilamentAdapter(BasePlatformAdapter):
                         stage="initialize_api",
                     )
                 return False
-            if self._polling:
-                logger.info(
-                    "filament-fcm: transport is poll_work; skipping FCM "
-                    "registration (Stages 2-3)"
-                )
-            elif not await self._register_fcm():
-                logger.error("filament-fcm: Stage 2 (FCM registration) failed")
-                slog.error("filament_fcm.connect.stage_failed", stage="register_fcm")
-                return False
-            elif not await self._register_pusher():
-                logger.error("filament-fcm: Stage 3 (push token registration) failed")
-                slog.error("filament_fcm.connect.stage_failed", stage="register_pusher")
-                return False
             # Pull the server-held agent config into the local store files (or
             # seed the server from them if it holds no document yet) BEFORE
-            # the listener starts: the very first push must already run
+            # the poll loop starts: the very first item must already run
             # against the server's policy (a revoked grant must not survive a
             # restart even for one event). Best-effort and error-silenced —
             # never fails or delays reconnects.
@@ -913,19 +892,14 @@ class FCMFilamentAdapter(BasePlatformAdapter):
                         "continuing on local files"
                     )
 
-            if self._polling:
-                self._start_polling()
-            elif not await self._start_listener():
-                logger.error("filament-fcm: Stage 4 (FCM listener) failed")
-                slog.error("filament_fcm.connect.stage_failed", stage="start_listener")
-                return False
+            self._start_polling()
 
-            # Offline catch-up for vouches, after Stage 4 on purpose. Run before
-            # the listener was up and a vouch landing in between was missed by
-            # both paths — no push to receive, mailbox already read — leaving the
-            # admin nothing to approve until the next restart. _accept_vouch
-            # dedupes the overlap this ordering creates instead.
+            # Offline catch-up for vouches, after Stage 2 on purpose: a vouch
+            # landing between a sweep and the first poll would otherwise wait
+            # for the next sweep. _accept_vouch dedupes the overlap this
+            # ordering creates instead.
             await self._accept_pending_vouches()
+            self._last_pending_sweep = time.monotonic()
             await self._announce_completed_upgrade()
 
             self._mark_connected()
@@ -952,7 +926,7 @@ class FCMFilamentAdapter(BasePlatformAdapter):
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._seed_profile(), timeout=30.0)
 
-            # First-contact hello, once the listener is up so the agent's
+            # First-contact hello, once the poll loop is up so the agent's
             # reply path is fully live. Never block/fail the connect on it.
             await self._maybe_greet()
             return True
@@ -1487,46 +1461,75 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         """Accept all pending loop invites via MCP tools.
 
         Called during Stage 1 so the agent joins rooms it was invited to
-        while offline.  Failures are logged but do not block startup.
+        while offline, and again by the heartbeat's periodic sweep. Current
+        servers join agents to rooms themselves and no longer offer the
+        tools: the first "unknown tool" answer stops the sweep calling them.
+        Failures are logged but never block startup.
         """
-        if not self._filament_api:
+        if not self._filament_api or self._invite_tools_gone:
             return
         try:
-            with bound_context(call_origin="startup"):
+            with bound_context(call_origin="invite_sweep"):
                 result = await self._filament_api.list_pending_invites()
+            if _is_unknown_tool(FilamentAPI.result_error(result)):
+                self._invite_tools_gone = True
+                logger.info(
+                    "filament-fcm: the server joins this agent to rooms "
+                    "itself; not sweeping invites"
+                )
+                return
             invites = self._filament_api.parse_tool_result(result)
             if not isinstance(invites, dict):
                 return
             rooms = invites.get("rooms") or invites.get("invites") or []
             if not rooms:
-                logger.info("filament-fcm: no pending invites")
+                logger.debug("filament-fcm: no pending invites")
                 return
             for invite in rooms:
                 loop_id = invite.get("room_id") if isinstance(invite, dict) else invite
-                if not loop_id:
-                    continue
-                try:
-                    with bound_context(call_origin="startup"):
-                        await self._filament_api.accept_invite(loop_id)
-                    logger.info("filament-fcm: accepted invite to %s", loop_id)
-                except Exception:
-                    logger.warning(
-                        "filament-fcm: failed to accept invite to %s",
-                        loop_id,
-                        exc_info=True,
-                    )
+                if loop_id:
+                    await self._accept_invite(loop_id)
         except Exception:
             logger.warning(
                 "filament-fcm: failed to list pending invites", exc_info=True
             )
+
+    async def _accept_invite(
+        self, loop_id: str, label: str | None = None, inviter: str | None = None
+    ) -> bool:
+        """Accept one invite: from a sweep, or from an ``invite`` poll item
+        (servers that hand those over). Membership is not a security
+        boundary here (see the trust-zone model), so every invite is
+        accepted. True if the server took it. Never raises."""
+        name = label or loop_id
+        try:
+            with bound_context(call_origin="invite_accept"):
+                result = await self._filament_api.accept_invite(loop_id)
+        except Exception:
+            logger.warning(
+                "filament-fcm: failed to accept invite to %s", name, exc_info=True
+            )
+            return False
+        error = FilamentAPI.result_error(result)
+        if error:
+            logger.warning(
+                "filament-fcm: accept_invite for %s refused: %s", name, error
+            )
+            return False
+        logger.info(
+            "filament-fcm: accepted invite to %s%s",
+            name,
+            f" from {inviter}" if inviter else "",
+        )
+        return True
 
     async def _accept_vouch(
         self, loop_id: str, label: str | None = None, inviter: str | None = None
     ) -> bool:
         """Accept one vouch, retrying transient failures. True if it knocked.
 
-        Both entry points funnel through here: the startup sweep and the live
-        ``knock_invite_received`` push. Without a retry a single blip left the
+        Both entry points funnel through here: the sweeps and a ``vouch`` poll
+        item (servers that hand those over). Without a retry a single blip left the
         vouch unaccepted, so no member proposal existed and the loop admin had
         nothing to approve — indistinguishable to them from never being vouched,
         and only recoverable by restarting the gateway.
@@ -1617,21 +1620,30 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         the vouch into a member proposal a loop admin then approves; without this
         the vouch is invisible to the admin and can never be approved.
 
-        This is the offline catch-up path: a vouch that arrived while the agent
-        was down has no push to replay, and the mailbox is the only record of it.
-        Runs after the listener is live so a vouch landing mid-startup is caught
-        by one path or the other. Failures are logged but never block startup.
+        This is the catch-up path, run at connect and by the heartbeat's
+        periodic sweep: the mailbox is the only record of a vouch that no poll
+        item carried. Current servers accept vouches themselves and no longer
+        offer the tools: the first "unknown tool" answer stops the sweep
+        calling them. Failures are logged but never block startup.
         """
-        if not self._filament_api:
+        if not self._filament_api or self._vouch_tools_gone:
             return
         try:
-            result = await self._filament_api.list_vouches()
+            with bound_context(call_origin="vouch_sweep"):
+                result = await self._filament_api.list_vouches()
+            if _is_unknown_tool(FilamentAPI.result_error(result)):
+                self._vouch_tools_gone = True
+                logger.info(
+                    "filament-fcm: the server accepts this agent's vouches "
+                    "itself; not sweeping them"
+                )
+                return
             parsed = self._filament_api.parse_tool_result(result)
             if not isinstance(parsed, dict):
                 return
             vouches = parsed.get("vouches") or []
             if not vouches:
-                logger.info("filament-fcm: no pending vouches")
+                logger.debug("filament-fcm: no pending vouches")
                 return
             for vouch in vouches:
                 loop_id = vouch.get("loop_id") if isinstance(vouch, dict) else vouch
@@ -1641,148 +1653,17 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         except Exception:
             logger.warning("filament-fcm: failed to list vouches", exc_info=True)
 
-    async def _register_fcm(self) -> bool:
-        """Stage 2: FCM checkin + registration → FCM token."""
-        try:
-            logger.info("filament-fcm: [Stage 2] registering with FCM")
-            slog.info("filament_fcm.stage.start", stage="register_fcm")
-            fcm_config = FCMConfig.from_env()
-            self._fcm_client = FilamentFCMClient(
-                config=fcm_config,
-                on_message=self._on_push_message,
-                credentials=self._credentials,
-                on_ping=self._on_ping,
-                on_invite=self._on_invite,
-                on_vouch=self._on_vouch,
-                on_reaction=self._on_reaction,
-                on_receiver_dead=self._on_fcm_receiver_dead,
-            )
-            fcm_token = await self._fcm_client.checkin_or_register()
-            logger.info(
-                "filament-fcm: [Stage 2] FCM registered (token fingerprint: %s)",
-                fingerprint(fcm_token),
-            )
-            slog.info(
-                "filament_fcm.stage.complete",
-                stage="register_fcm",
-                fcm_token_fingerprint=fingerprint(fcm_token),
-            )
-            return True
-        except Exception:
-            logger.exception("filament-fcm: [Stage 2] FCM registration failed")
-            slog.exception("filament_fcm.stage.failed", stage="register_fcm")
-            return False
-
-    def _on_fcm_receiver_dead(self, detail: str) -> None:
-        """The FCM push receiver died and cannot come back on its own.
-
-        The library never recovers a receiver whose internal tasks have
-        ended (e.g. after a network/DNS outage exhausts its retries), so
-        the gateway would stay up — heartbeating, looking Connected — while
-        deaf to every push. Report a retryable fatal error instead: the
-        gateway's reconnect watcher tears this adapter down and rebuilds a
-        fresh one, re-running all connect stages — including push-token
-        registration, so a rotated FCM token is re-registered as a matter
-        of course.
-        """
-        self._set_fatal_error(
-            "fcm_receiver_dead",
-            f"FCM push receiver died ({detail}); reconnecting",
-            retryable=True,
-        )
-        self._schedule_async(self._notify_fatal_error(), "receiver-death notification")
-
-    async def _register_pusher(self) -> bool:
-        """Stage 3: Register FCM token with the Filament server via MCP tool."""
-        if not self._filament_api or not self._fcm_client:
-            logger.error("filament-fcm: [Stage 3] skipped — missing API or FCM client")
-            return False
-
-        try:
-            fcm_token = self._fcm_client.fcm_token
-            if not fcm_token:
-                logger.error("filament-fcm: [Stage 3] no FCM token available")
-                return False
-            logger.info(
-                "filament-fcm: [Stage 3] registering push token with the server"
-            )
-            slog.info(
-                "filament_fcm.stage.start",
-                stage="register_pusher",
-                fcm_token_fingerprint=fingerprint(fcm_token),
-            )
-            with bound_context(call_origin="startup"):
-                result = await self._filament_api.register_push_token(
-                    token=fcm_token,
-                    platform="android",
-                )
-
-            # Check if the tool exists on the server.
-            if isinstance(result, dict):
-                error = result.get("error")
-                if isinstance(error, dict):
-                    error_msg = error.get("message", "")
-                elif isinstance(error, str):
-                    error_msg = error
-                else:
-                    error_msg = ""
-
-                if error_msg:
-                    logger.error(
-                        "filament-fcm: [Stage 3] push token registration error: %s",
-                        error_msg,
-                    )
-                    slog.error(
-                        "filament_fcm.stage.failed",
-                        stage="register_pusher",
-                        error=error_msg,
-                    )
-                    return False
-
-            logger.info("filament-fcm: [Stage 3] push token registered successfully")
-            slog.info("filament_fcm.stage.complete", stage="register_pusher")
-            return True
-        except Exception:
-            logger.exception("filament-fcm: [Stage 3] push token registration failed")
-            slog.exception("filament_fcm.stage.failed", stage="register_pusher")
-            return False
-
-    async def _start_listener(self) -> bool:
-        """Stage 4: Start FCM push listener."""
-        if not self._fcm_client:
-            logger.error("filament-fcm: [Stage 4] skipped — no FCM client")
-            return False
-
-        try:
-            logger.info("filament-fcm: [Stage 4] starting FCM listener")
-            slog.info("filament_fcm.stage.start", stage="start_listener")
-            # start() creates internal asyncio tasks and returns immediately.
-            # The client watches its own internal tasks and reports receiver
-            # death via on_receiver_dead (see _on_fcm_receiver_dead).
-            await self._fcm_client.start()
-
-            logger.info("filament-fcm: [Stage 4] FCM listener started")
-            slog.info("filament_fcm.stage.complete", stage="start_listener")
-
-            # Presence heartbeat: a cheap authenticated MCP call every ~20s.
-            # Server-side, any authenticated traffic marks the agent's
-            # presence online, so the principal's status dot reflects whether
-            # this gateway is actually up — not just whether it once
-            # connected. The interval must stay inside Synapse's 30s
-            # presence decay window (see _heartbeat_loop).
-            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
-            return True
-        except Exception:
-            logger.exception("filament-fcm: [Stage 4] failed to start FCM listener")
-            slog.exception("filament_fcm.stage.failed", stage="start_listener")
-            return False
-
     # ── poll_work transport ─────────────────────────────────────────
 
     def _start_polling(self) -> None:
-        """Stage 4, poll flavor: the poll_work loop plus the presence
-        heartbeat the FCM listener would have started."""
-        logger.info("filament-fcm: [Stage 4] starting the poll_work loop")
+        """Stage 2: the poll_work loop, plus the presence heartbeat.
+
+        Presence heartbeat: a cheap authenticated call every ~20s. Server-side,
+        any authenticated traffic marks the agent's presence online, so the
+        principal's status dot reflects whether this gateway is actually up,
+        not just whether it once connected. The interval must stay inside
+        Synapse's 30s presence decay window (see _heartbeat_loop)."""
+        logger.info("filament-fcm: [Stage 2] starting the poll_work loop")
         slog.info("filament_fcm.stage.start", stage="start_polling")
         self._poll_task = asyncio.create_task(self._run_poll_loop())
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
@@ -1811,10 +1692,25 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         )
         try:
             await loop.run()
+        except asyncio.CancelledError:
+            raise
         except poll_transport.PollFatal as e:
             logger.error("filament-fcm: polling stopped: %s", e)
             slog.error("filament_fcm.poll.fatal", error=str(e))
             self._set_fatal_error("poll_failed", str(e), retryable=e.retryable)
+            await self._notify_fatal_error()
+        except Exception as e:
+            # The loop only ends by cancellation or PollFatal. Anything else
+            # would leave the gateway up, heartbeating and looking connected
+            # while nothing reaches the agent: report it so the gateway's
+            # reconnect watcher builds a fresh adapter and loop.
+            logger.exception("filament-fcm: the poll_work loop died")
+            slog.exception("filament_fcm.poll.died")
+            self._set_fatal_error(
+                "poll_loop_died",
+                f"the poll_work loop stopped ({type(e).__name__}: {e}); reconnecting",
+                retryable=True,
+            )
             await self._notify_fatal_error()
 
     def _gateway_admitting(self) -> bool:
@@ -1883,32 +1779,41 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         return info
 
     async def _dispatch_poll_item(self, item: poll_transport.PollItem) -> None:
-        """Hand one poll_work item to the handler its FCM push would reach.
+        """Hand one poll_work item to its handler.
 
-        Message and reaction turns are scheduled, not awaited, as pushes are:
-        the next poll goes out while they run. An item's messages keep their
-        order."""
+        Message and reaction turns are scheduled, not awaited: the next poll
+        goes out while they run. An item's messages keep their order. An item
+        whose ``reply_with`` is null gets no turn: the server will not let
+        the agent answer there (a listen-only channel, or a mention-only one
+        where nothing mentions it), and the next poll's cursor finishes it."""
         if item.kind == "invite":
-            self._on_invite(
-                InviteMessage(
-                    room_id=item.loop_id,
-                    branch_type="add_to_space",
-                    inviter=item.sender,
-                    inviter_id=item.sender,
-                    room_name=item.name or "",
-                    raw=item.raw,
-                )
+            self._schedule_async(
+                self._accept_invite(item.loop_id, item.name, item.sender),
+                "invite accept",
             )
             return
         if item.kind == "vouch":
-            self._on_vouch(
-                VouchMessage(
-                    loop_id=item.loop_id,
-                    inviter=item.sender,
-                    inviter_id=item.sender,
-                    loop_name=item.name,
-                    raw=item.raw,
-                )
+            self._schedule_async(
+                self._accept_vouch(
+                    item.loop_id, label=item.name or item.loop_id, inviter=item.sender
+                ),
+                "vouch accept",
+            )
+            return
+        if not item.answerable:
+            logger.info(
+                "filament-fcm: poll_work: %s item in %s names no reply; no turn",
+                item.kind,
+                item.channel_id,
+            )
+            slog.info(
+                "filament_fcm.turn.skipped",
+                reason="no_reply_allowed",
+                room_id=item.channel_id,
+                event_ids=[
+                    _str_field(row, "event_id")
+                    for row in item.messages or item.reactions
+                ],
             )
             return
         self._schedule_async(self._run_poll_item(item), f"poll {item.kind}")
@@ -1928,7 +1833,22 @@ class FCMFilamentAdapter(BasePlatformAdapter):
                 info = await self._room_info_for(item.channel_id, unknown[0])
         is_direct = info.is_direct if item.is_direct is None else item.is_direct
         for row in item.messages:
+            if row.get("is_system") is True:
+                # A system or service event (filament_god's notices, server
+                # state such as an avatar change): never something to answer.
+                logger.info(
+                    "filament-fcm: skipping system message %s in %s",
+                    row["event_id"],
+                    item.channel_id,
+                )
+                continue
             body = _str_field(row, "body")
+            media = row.get("media")
+            media = (
+                [m for m in media if isinstance(m, dict)]
+                if isinstance(media, list)
+                else []
+            )
             await self._handle_push_message(
                 PushMessage(
                     event_id=row["event_id"],
@@ -1938,17 +1858,19 @@ class FCMFilamentAdapter(BasePlatformAdapter):
                     sender_display_name=info.members.get(_str_field(row, "sender"), ""),
                     body=body,
                     is_direct=is_direct,
-                    branch_type="direct_message" if is_direct else "channel_message",
                     thread_id=item.thread_id,
                     is_mention=row.get("is_mention") is True,
                     is_everyone_mention=poll_transport.everyone_mentioned(body),
                     raw={"poll_work": row},
-                    has_content=bool(body.strip()) or not row.get("media"),
+                    has_content=bool(body.strip()) or not media,
                     loop_name=info.loop_name,
-                    has_media=bool(row.get("media")),
+                    has_media=bool(media),
                     sender_is_agent=row.get("is_from_agent")
                     if isinstance(row.get("is_from_agent"), bool)
                     else None,
+                    # The row is the same message get_thread would return, so
+                    # its descriptors are the ones a lookup would find.
+                    media=media,
                 )
             )
         for row in item.reactions:
@@ -1961,7 +1883,6 @@ class FCMFilamentAdapter(BasePlatformAdapter):
                     sender_display_name=info.members.get(_str_field(row, "sender"), ""),
                     key=_str_field(row, "key"),
                     target_event_id=_str_field(row, "target_event_id"),
-                    removed=False,
                     is_direct=is_direct,
                     thread_id=item.thread_id,
                     raw={"poll_work": row},
@@ -1997,51 +1918,22 @@ class FCMFilamentAdapter(BasePlatformAdapter):
             # raises, so it can't disturb the presence cadence.
             with bound_context(call_origin="heartbeat"):
                 await self._server_config.maybe_report_tools()
-            # So does the push-path probe, on its own much longer interval.
-            await self._maybe_request_probe()
+            # So does the invite and vouch sweep, on its own longer interval.
+            await self._maybe_sweep_pending()
 
-    # ── Push-path probe ─────────────────────────────────────────────
+    async def _maybe_sweep_pending(self) -> None:
+        """Sweep pending invites and vouches, at most once per interval.
 
-    async def _maybe_request_probe(self) -> None:
-        """Ask the server to ping us, at most once per interval.
-
-        Everything else this gateway sends proves only that we can reach the
-        server. That stays true when our FCM registration has been invalidated
-        or the listener has died, which is exactly the failure a principal
-        experiences as "my agent stopped answering" while every status surface
-        reads healthy. The only way to test the other direction is to be sent
-        something, so we ask.
-
-        The cadence lives here rather than on the server because this timer
-        already exists, and because an agent too broken to ask is one whose
-        heartbeat has stopped anyway — which the server reads directly. Never
-        raises: a failed probe request is itself a symptom, not a reason to
-        disturb the heartbeat.
-        """
-        if not self._filament_api or getattr(self, "_polling", False):
-            # The probe tests the FCM path; a polling agent has none.
-            return
+        Catches what no poll item carried, on servers that still leave
+        accepting them to the agent. Never raises: both sweeps log their own
+        failures."""
         now = time.monotonic()
-        if (
-            self._last_probe_request is not None
-            and (now - self._last_probe_request) < _PROBE_REQUEST_INTERVAL_S
-        ):
+        last = self._last_pending_sweep
+        if last is not None and now - last < _PENDING_SWEEP_INTERVAL_S:
             return
-        self._last_probe_request = now
-        try:
-            with bound_context(call_origin="probe_request"):
-                result = await self._filament_api.request_probe()
-        except Exception:
-            logger.warning("filament-fcm: probe request failed", exc_info=True)
-            return
-        if isinstance(result, dict) and result.get("no_push_tokens"):
-            # We never registered for push, so no probe can arrive. Worth
-            # saying out loud: the gateway is running but unreachable.
-            logger.warning(
-                "filament-fcm: probe requested but no push token is registered"
-            )
-        else:
-            logger.debug("filament-fcm: probe requested")
+        self._last_pending_sweep = now
+        await self._accept_pending_invites()
+        await self._accept_pending_vouches()
 
     # ── Update check ────────────────────────────────────────────────
 
@@ -2266,9 +2158,6 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         # about to close, or through whichever API replaces it.
         status_publisher.reset()
 
-        if self._fcm_client:
-            await self._fcm_client.stop()
-
         if self._poll_task and not self._poll_task.done():
             self._poll_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -2291,7 +2180,7 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         slog.info(
             "filament_fcm.adapter.disconnected",
             gateway_instance_id=self._gateway_instance_id,
-            had_fcm_client=self._fcm_client is not None,
+            had_poll_loop=self._poll_task is not None,
             had_heartbeat=self._heartbeat_task is not None,
         )
 
@@ -2564,103 +2453,13 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         """Return metadata about a chat/room."""
         return {"name": chat_id, "type": "channel"}
 
-    # ── Push message handling ───────────────────────────────────────
-
-    def _on_ping(self, payload: dict) -> None:
-        """A liveness ping arrived via FCM: answer with the pong endpoint.
-
-        Calls ``POST /mcp/agents/pong`` — a dedicated HTTP endpoint, not
-        an MCP tool.  This completes the principal's round-trip check
-        (server → FCM → harness → server) without involving the LLM.
-        """
-        nonce = payload.get("nonce", "")
-
-        async def _pong() -> None:
-            if not self._filament_api:
-                logger.warning("filament-fcm: ping received but API not ready")
-                return
-            try:
-                with bound_context(call_origin="ping_pong"):
-                    await self._filament_api.pong(nonce)
-                logger.info("filament-fcm: pong sent (nonce=%s)", nonce)
-            except Exception:
-                logger.exception("filament-fcm: pong failed")
-
-        self._schedule_async(_pong(), "pong")
-
-    def _on_invite(self, invite: InviteMessage) -> None:
-        """An invite arrived via FCM: accept it immediately.
-
-        Runs in the firebase-messaging callback context (synchronous).
-        Schedules async accept on the event loop.
-        """
-
-        async def _accept() -> None:
-            if not self._filament_api:
-                logger.warning("filament-fcm: invite received but API not ready")
-                return
-            try:
-                with bound_context(call_origin="invite_accept"):
-                    await self._filament_api.accept_invite(invite.room_id)
-                logger.info(
-                    "filament-fcm: accepted invite to %s (%s) from %s",
-                    invite.room_name or invite.room_id,
-                    invite.branch_type,
-                    invite.inviter,
-                )
-            except Exception:
-                logger.exception(
-                    "filament-fcm: failed to accept invite to %s",
-                    invite.room_id,
-                )
-
-        self._schedule_async(_accept(), "invite accept")
-
-    def _on_vouch(self, vouch: VouchMessage) -> None:
-        """A vouch arrived via FCM: accept it so a loop admin can approve.
-
-        Accepting a vouch knocks on the loop and records the voucher, turning
-        it into a member proposal the loop admin then approves — the agent is
-        not joined until that approval, so this crosses no membership boundary.
-        Runs in the firebase-messaging callback context (synchronous);
-        schedules async accept on the event loop.
-        """
-
-        async def _accept() -> None:
-            await self._accept_vouch(
-                vouch.loop_id,
-                label=vouch.loop_name or vouch.loop_id,
-                inviter=vouch.inviter,
-            )
-
-        self._schedule_async(_accept(), "vouch accept")
-
-    def _on_push_message(self, msg: PushMessage) -> None:
-        """Called by the FCM client when a push notification arrives.
-
-        Runs in the firebase-messaging callback context (synchronous).
-        Schedules async handling on the event loop.
-        """
-        slog.info(
-            "filament_fcm.message.scheduled",
-            installation_id=self._installation_id,
-            gateway_instance_id=self._gateway_instance_id,
-            fcm_client_id=msg.fcm_client_id,
-            push_receive_id=msg.push_receive_id,
-            persistent_id=msg.persistent_id,
-            event_id=msg.event_id,
-            room_id=msg.room_id,
-        )
-        self._schedule_async(self._handle_push_message(msg), "push message")
+    # ── Message handling ────────────────────────────────────────────
 
     async def _handle_push_message(self, msg: PushMessage) -> None:
         turn_id = new_id("turn")
         with bound_context(
             installation_id=self._installation_id,
             gateway_instance_id=self._gateway_instance_id,
-            fcm_client_id=msg.fcm_client_id,
-            push_receive_id=msg.push_receive_id,
-            persistent_id=msg.persistent_id,
             turn_id=turn_id,
             trigger_event_id=msg.event_id,
         ):
@@ -2758,7 +2557,6 @@ class FCMFilamentAdapter(BasePlatformAdapter):
             room_name=msg.room_name,
             sender=msg.sender,
             sender_display_name=msg.sender_display_name,
-            branch_type=msg.branch_type,
             is_direct=msg.is_direct,
             thread_id=msg.thread_id,
             is_mention=msg.is_mention,
@@ -2883,13 +2681,11 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         if not admitted:
             logger.info(
                 "filament-fcm: skipping message in %s (wake policy: not woken; "
-                "mention=%s, everyone=%s, thread_follow_up=%s, "
-                "reply_to_me=%s, judged=%s)",
+                "mention=%s, everyone=%s, thread_follow_up=%s, judged=%s)",
                 msg.room_name,
                 mentioned,
                 msg.is_everyone_mention,
                 thread_follow_up,
-                msg.is_reply_to_me,
                 judged,
             )
             slog.info(
@@ -2897,7 +2693,6 @@ class FCMFilamentAdapter(BasePlatformAdapter):
                 turn_id=turn_id,
                 reason="wake_policy",
                 mentioned=mentioned,
-                is_reply_to_me=msg.is_reply_to_me,
             )
             return
 
@@ -2939,9 +2734,9 @@ class FCMFilamentAdapter(BasePlatformAdapter):
             self._shared_sessions_effective(),
         )
         # Two independent reads for one admitted wake, in one round trip: the
-        # attachment note (the push never includes attachments, ENG-603) and
-        # the channel-history cue. Only for admitted wakes, so skipped
-        # messages don't cost an API call.
+        # attachment note (from the row's descriptors, or fetched when the
+        # message does not say) and the channel-history cue. Only for
+        # admitted wakes, so skipped messages don't cost an API call.
         key = history_key(
             msg.room_id, keying_thread, msg.sender, self._shared_sessions_effective()
         )
@@ -3178,9 +2973,9 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         """Why the server judged this message as meant for the agent
         ("addressed" or "forward"), or None.
 
-        A poll_work row carries the judgement. A push does not, so the row is
-        read with ``get_thread``, which the server has already judged by the
-        time it pushes. Any failure leaves the agent asleep.
+        A poll_work row carries the judgement. A message without its row is
+        read with ``get_thread``, which carries the same fields. Any failure
+        leaves the agent asleep.
         """
         if self._wake_policy.smart_wake(msg.room_id) != "on":
             return None
@@ -3217,10 +3012,11 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         """Whether the message's sender is an agent (bot) — the storm-guard
         input for engaged-thread wakes (ENG-724).
 
-        The push payload carries no such flag, so read it from the thread via
-        ``get_thread``, whose messages each carry the server-computed
-        ``is_from_agent``. One call per unknown sender: the answer is cached
-        for the process lifetime (agent status is a property of the user).
+        A poll_work row says (``is_from_agent``). A message that does not is
+        classified from the thread via ``get_thread``, whose messages each
+        carry the same server-computed flag. One call per unknown sender:
+        the answer is cached for the process lifetime (agent status is a
+        property of the user).
         Returns ``None`` when unclassifiable (API failure, sender not found in
         the thread) — the caller treats that as "agent" and stays asleep,
         because waking on an unknown sender is what re-opens the agent storm.
@@ -3228,7 +3024,7 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         if msg.sender in self._sender_is_agent_cache:
             return self._sender_is_agent_cache[msg.sender]
         if msg.sender_is_agent is not None:
-            # The push already says; the same server-computed fact get_thread
+            # The row already says; the same server-computed fact get_thread
             # would return, without the round trip.
             self._sender_is_agent_cache[msg.sender] = msg.sender_is_agent
             return msg.sender_is_agent
@@ -3340,9 +3136,9 @@ class FCMFilamentAdapter(BasePlatformAdapter):
         else:
             body = self._strip_mention(msg.body) if msg.body else msg.body
             # Two independent reads in one round trip: the attachment note
-            # (the push never includes attachments, ENG-603, so an uncaptioned
-            # image would otherwise arrive as an empty message) and the
-            # conversation context this session may not have seen (below).
+            # (an uncaptioned image would otherwise arrive as an empty
+            # message) and the conversation context this session may not have
+            # seen (below).
             if not is_backchannel:
                 context_read = self._context_breadcrumb(
                     msg.room_id,
@@ -3662,30 +3458,11 @@ class FCMFilamentAdapter(BasePlatformAdapter):
                 send_result.error,
             )
 
-    def _on_reaction(self, reaction: ReactionMessage) -> None:
-        """An emoji reaction arrived via FCM (a potential wake-up signal)."""
-        slog.info(
-            "filament_fcm.reaction.scheduled",
-            installation_id=self._installation_id,
-            gateway_instance_id=self._gateway_instance_id,
-            fcm_client_id=reaction.fcm_client_id,
-            push_receive_id=reaction.push_receive_id,
-            persistent_id=reaction.persistent_id,
-            event_id=reaction.event_id,
-            target_event_id=reaction.target_event_id,
-            room_id=reaction.room_id,
-            key=reaction.key,
-        )
-        self._schedule_async(self._handle_reaction(reaction), "reaction")
-
     async def _handle_reaction(self, reaction: ReactionMessage) -> None:
         turn_id = new_id("turn")
         with bound_context(
             installation_id=self._installation_id,
             gateway_instance_id=self._gateway_instance_id,
-            fcm_client_id=reaction.fcm_client_id,
-            push_receive_id=reaction.push_receive_id,
-            persistent_id=reaction.persistent_id,
             turn_id=turn_id,
             trigger_event_id=reaction.event_id,
         ):
@@ -3807,8 +3584,8 @@ class FCMFilamentAdapter(BasePlatformAdapter):
             SERVER_GUIDE_POINTER if self._server_guide_ready else ""
         )
         # Trusted framing line, present only when the waking sender IS the
-        # principal. Both ids are server-attributed (sender from the push
-        # payload, owner from get_self at connect) — never message content or
+        # principal. Both ids are server-attributed (sender from the work
+        # item, owner from get_self at connect) — never message content or
         # display names, which anyone can set to impersonate the principal.
         # It rides in the signal block, with the trusted framing, never inside
         # the untrusted event-data block.
