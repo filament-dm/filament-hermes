@@ -37,11 +37,6 @@ class _MessageEvent:
 
 
 def _install_stubs() -> None:
-    fb = types.ModuleType("firebase_messaging")
-    fb.FcmPushClient = type("FcmPushClient", (), {})
-    fb.FcmRegisterConfig = type("FcmRegisterConfig", (), {})
-    sys.modules["firebase_messaging"] = fb
-
     agent_pkg = types.ModuleType("agent")
     async_utils = types.ModuleType("agent.async_utils")
     async_utils.safe_schedule_threadsafe = lambda coro, loop, log_message="": None
@@ -105,7 +100,13 @@ def _load():
     pkg = types.ModuleType("hermes_filament_fcm")
     pkg.__path__ = [str(_PKG_DIR)]
     sys.modules["hermes_filament_fcm"] = pkg
-    for name in ("credentials", "fcm_client", "filament_api", "reactive", "adapter"):
+    for name in (
+        "credentials",
+        "poll_transport",
+        "filament_api",
+        "reactive",
+        "adapter",
+    ):
         spec = importlib.util.spec_from_file_location(
             f"hermes_filament_fcm.{name}", _PKG_DIR / f"{name}.py"
         )
@@ -117,7 +118,7 @@ def _load():
 
 adapter = _load()
 turn_context = sys.modules["hermes_filament_fcm.turn_context"]
-fcm_client = sys.modules["hermes_filament_fcm.fcm_client"]
+poll_transport = sys.modules["hermes_filament_fcm.poll_transport"]
 reactive = sys.modules["hermes_filament_fcm.reactive"]
 media_tool = sys.modules["hermes_filament_fcm.media_tool"]
 
@@ -146,7 +147,7 @@ class _Api:
 
 
 def _adapter(api):
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a._filament_api = api
     a._installation_id = "inst"
     return a
@@ -302,7 +303,7 @@ def _control_adapter(tmp_path, monkeypatch, api):
         lambda: cache,
         raising=False,
     )
-    a = adapter.FCMFilamentAdapter(object(), filament_api=api, server_sync=_Sync())
+    a = adapter.FilamentAdapter(object(), filament_api=api, server_sync=_Sync())
     a._cc_room_id = _CC_ROOM
     a._owner_id = _OWNER
     dispatched = []
@@ -315,7 +316,7 @@ def _control_adapter(tmp_path, monkeypatch, api):
 
 
 def _control_msg(body="look", has_content=True):
-    return fcm_client.PushMessage(
+    return poll_transport.PushMessage(
         event_id="$evt",
         room_id=_CC_ROOM,
         room_name="backchannel",
@@ -323,7 +324,6 @@ def _control_msg(body="look", has_content=True):
         sender_display_name="Irena",
         body=body,
         is_direct=True,
-        branch_type="direct_message",
         thread_id=None,
         is_mention=False,
         is_everyone_mention=False,
@@ -372,7 +372,7 @@ def test_only_capped_images_in_formats_hermes_reads_are_fetched():
 def test_data_turn_images_are_never_fetched(tmp_path):
     # A non-principal's image in a shared channel: the note only.
     api = _InboundApi([_IMAGE])
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a._server_config = _Sync()
     a._user_id = "@agent:s"
     a._owner_id = _OWNER
@@ -397,7 +397,7 @@ def test_data_turn_images_are_never_fetched(tmp_path):
         woke.append(kwargs)
 
     a._wake = _record_wake
-    msg = fcm_client.PushMessage(
+    msg = poll_transport.PushMessage(
         event_id="$evt",
         room_id="!shared:s",
         room_name="general",
@@ -405,7 +405,6 @@ def test_data_turn_images_are_never_fetched(tmp_path):
         sender_display_name="Stranger",
         body="@agent look",
         is_direct=False,
-        branch_type="channel_message",
         thread_id=None,
         is_mention=True,
         is_everyone_mention=False,

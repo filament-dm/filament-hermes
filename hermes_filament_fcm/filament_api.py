@@ -57,8 +57,8 @@ class FilamentAPI:
         # The httpx client is created lazily and bound to the event loop that
         # first uses it, then recreated if the running loop changes. An
         # AsyncClient's connection pool binds its async primitives (locks/events)
-        # to a single loop, so sharing one across loops — the firebase-messaging
-        # thread, the gateway loop, a reconnect — raises "bound to a different
+        # to a single loop, so sharing one across loops — the gateway loop, a
+        # CLI command's own loop, a reconnect — raises "bound to a different
         # event loop". See _client_for_loop.
         self._client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
@@ -420,7 +420,7 @@ class FilamentAPI:
 
         Works for bare (non-threaded) messages too — the message comes back
         as the root with no replies. Used to look up attachment metadata for
-        media messages, which push payloads never include (ENG-603).
+        a message that arrived without it.
         """
         return await self.call_tool("get_thread", {"message_id": message_id})
 
@@ -455,18 +455,6 @@ class FilamentAPI:
         as ``runtime``. Servers that predate the tool answer "Unknown tool".
         """
         return await self.call_tool("report_runtime", runtime)
-
-    async def register_push_token(
-        self, token: str, platform: str = "android"
-    ) -> dict[str, Any]:
-        """Register an FCM push token with the server."""
-        return await self.call_tool(
-            "register_push_token",
-            {
-                "token": token,
-                "platform": platform,
-            },
-        )
 
     async def list_pending_invites(self) -> dict[str, Any]:
         """List loops the agent has been invited to but hasn't joined yet."""
@@ -805,28 +793,6 @@ class FilamentAPI:
         Sets the agent's presence to online. No request body.
         """
         await self._side_channel_post("/heartbeat")
-
-    async def request_probe(self) -> dict[str, Any]:
-        """POST /mcp/agents/probe-request — ask the server to ping us.
-
-        The inverse of every other call in this class. Those all prove we can
-        reach the server, and keep proving it while our own push listener is
-        dead; this asks the server to send one ``io.filament.ping`` push so the
-        inbound path is exercised too. The nonce comes back down that push and
-        goes home via ``pong``, so asking is not the same as passing.
-
-        The server applies its own minimum interval and answers
-        ``{"probed": false, "reason": "too_soon"}`` rather than erroring.
-        """
-        return await self._side_channel_post("/probe-request")
-
-    async def pong(self, nonce: str) -> dict[str, Any]:
-        """POST /mcp/agents/pong — acknowledge a liveness ping.
-
-        Args:
-            nonce: The nonce from the ``io.filament.ping`` FCM push.
-        """
-        return await self._side_channel_post("/pong", body={"nonce": nonce})
 
     async def get_config(self) -> tuple[int, dict[str, Any]]:
         """GET /mcp/agents/config — the server-held agent config document.

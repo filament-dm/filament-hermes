@@ -39,16 +39,6 @@ def _message_item(**overrides):
     return item
 
 
-# ── configuration ───────────────────────────────────────────────────
-
-
-def test_transport_defaults_to_fcm():
-    assert pt.transport_from_env({}) == "fcm"
-    assert pt.transport_from_env({"FILAMENT_TRANSPORT": ""}) == "fcm"
-    assert pt.transport_from_env({"FILAMENT_TRANSPORT": "carrier-pigeon"}) == "fcm"
-    assert pt.transport_from_env({"FILAMENT_TRANSPORT": " Poll "}) == "poll"
-
-
 # ── parsing ─────────────────────────────────────────────────────────
 
 
@@ -206,7 +196,7 @@ class _Server:
         return answer
 
 
-def _loop(server, dispatched=None, slept=None):
+def _loop(server, dispatched=None, slept=None, jitter=lambda: 1.0):
     async def dispatch(item):
         if dispatched is not None:
             dispatched.append(item)
@@ -215,7 +205,9 @@ def _loop(server, dispatched=None, slept=None):
         if slept is not None:
             slept.append(seconds)
 
-    return pt.PollLoop(server, dispatch, sleep=sleep)
+    # Full jitter (1.0) keeps each backoff at its ceiling, so the schedule
+    # reads plainly; the jitter itself is tested on its own.
+    return pt.PollLoop(server, dispatch, sleep=sleep, jitter=jitter)
 
 
 def _run(loop, polls):
@@ -286,7 +278,7 @@ def test_a_server_without_poll_work_is_fatal():
     with pytest.raises(pt.PollFatal) as raised:
         _run(_loop(_Server((None, "Unknown tool: poll_work"))), 1)
     assert raised.value.retryable is False
-    assert "FILAMENT_TRANSPORT" in str(raised.value)
+    assert "has no poll_work" in str(raised.value)
 
 
 def test_a_dispatch_failure_does_not_stop_the_batch():
@@ -560,3 +552,47 @@ def test_a_server_that_describes_the_room_needs_no_lookup():
 def test_an_older_server_item_needs_the_lookup():
     (item,) = pt.parse_response({"work": [_message_item()]}).work
     assert pt.room_info(item) is None
+
+
+# ── backoff jitter, busy, reply_with ────────────────────────────────
+
+
+def test_backoff_is_jittered_between_half_and_all_of_the_ceiling():
+    for draw, expected in ((0.0, [0.5, 1.0, 2.0]), (0.5, [0.75, 1.5, 3.0])):
+        server = _Server(*[(None, "HTTP 502")] * 3)
+        slept = []
+        _run(_loop(server, slept=slept, jitter=lambda d=draw: d), 3)
+        assert slept == expected
+
+
+def test_a_busy_answer_keeps_the_cursor_and_waits_its_hint():
+    server = _Server(
+        ({"work": [], "cursor": "c:1", "next_poll_ms": 1000}, None),
+        ({"busy": True, "next_poll_ms": 2500}, None),
+        ({"busy": True}, None),
+        ({"work": [_message_item()], "cursor": "c:2"}, None),
+    )
+    dispatched, slept = [], []
+    loop = _loop(server, dispatched, slept)
+    _run(loop, 4)
+    assert [c.get("cursor") for c in server.calls] == [None, "c:1", "c:1", "c:1"]
+    assert slept == [1.0, 2.5, 1.0]
+    assert len(dispatched) == 1 and loop.cursor == "c:2"
+    assert loop.failures == 0
+
+
+def test_reply_with_null_makes_an_item_unanswerable():
+    (named, null, absent) = pt.parse_response(
+        {
+            "work": [
+                _message_item(),
+                _message_item(reply_with=None),
+                {k: v for k, v in _message_item().items() if k != "reply_with"},
+            ],
+            "cursor": "c",
+        }
+    ).work
+    assert named.answerable is True
+    assert null.answerable is False
+    # A server that never names a reply leaves every item answerable.
+    assert absent.answerable is True

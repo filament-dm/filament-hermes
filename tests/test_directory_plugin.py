@@ -11,7 +11,7 @@ that are easy to break without noticing:
   version satisfying pyproject's constraint;
 * ``vendor/`` stays pure Python, so the one committed tree works everywhere.
 
-Loaded standalone (no Hermes, no firebase) like the other tests here.
+Loaded standalone (no Hermes) like the other tests here.
 """
 
 import importlib.machinery
@@ -29,16 +29,22 @@ _ROOT = Path(__file__).resolve().parent.parent
 _INIT = _ROOT / "__init__.py"
 _VENDOR = _ROOT / "vendor"
 
-# Declared in pyproject, shipped in vendor/. httpx is the third declared
-# dependency and is deliberately NOT vendored — it is a Hermes core dependency,
-# like firebase-messaging's aiohttp/cryptography/protobuf. http-ece is not
-# declared (it is firebase-messaging's own requirement) but is vendored, because
-# nothing else supplies it.
-VENDORED = ("firebase-messaging", "http-ece", "structlog")
-NOT_VENDORED = ("httpx", "aiohttp", "cryptography", "protobuf")
+# Declared in pyproject, shipped in vendor/. httpx is the other declared
+# dependency and is deliberately NOT vendored — it is a Hermes core dependency.
+# The rest of NOT_VENDORED were vendored or pulled in by the Firebase push
+# client earlier versions used; none of them may come back.
+VENDORED = ("structlog",)
+NOT_VENDORED = (
+    "httpx",
+    "aiohttp",
+    "cryptography",
+    "protobuf",
+    "firebase-messaging",
+    "http-ece",
+)
 
-# The same three as importable names, for the tests that resolve them.
-VENDORED_MODULES = ("firebase_messaging", "http_ece", "structlog")
+# The same, as importable names, for the tests that resolve them.
+VENDORED_MODULES = ("structlog",)
 
 
 def _load_root_init(package: str | None, seed_vendor: bool = False):
@@ -184,8 +190,8 @@ def test_dependency_is_vendored(dist):
 def test_vendored_version_satisfies_pyproject(dist):
     """vendor/ must not drift from the declared constraint.
 
-    Only the declared ones are checked: http-ece is firebase-messaging's own
-    requirement, so pyproject says nothing about it.
+    Only the declared ones are checked; a transitive one would have nothing
+    in pyproject to satisfy.
     """
     constraints = _pyproject_constraints()
     if dist not in constraints:

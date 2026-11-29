@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Install the Filament FCM gateway plugin into an existing Hermes Agent and
+# Install the Filament gateway plugin into an existing Hermes Agent and
 # connect it, using the agent token from the Filament app.
 #
 # Run the one-liner the Filament app gives you:
@@ -21,7 +21,7 @@
 #   FILAMENT_PROFILE     install into this named Hermes profile instead of the
 #                        one HERMES_HOME points at, creating it if missing.
 #                        Each profile is an independent HERMES_HOME with its
-#                        own gateway and FCM identity — how one Hermes
+#                        own gateway and Filament agent — how one Hermes
 #                        instance hosts several Filament agents.
 #
 # This plugin installs as a Hermes *directory plugin*: its Python dependencies
@@ -301,7 +301,7 @@ fi
 # FILAMENT_PROFILE targets a named profile (creating it if missing) instead of
 # the profile HERMES_HOME already points at. Each profile is an independent
 # HERMES_HOME under <root>/profiles/<name> — own config.yaml, .env, gateway,
-# and (via the plugin's HERMES_HOME-derived state dir) its own FCM identity —
+# and (via the plugin's HERMES_HOME-derived state dir) its own Filament state —
 # which is how one Hermes instance hosts several Filament agents.
 #
 # Everything below (plugin clone into $HERMES_HOME/plugins, setup wizard, s6
@@ -417,7 +417,7 @@ ${PLUGIN_REF:-main}/install.sh | CONNECT_TOKEN=... bash"
 # the whole block dies with "bad substitution". `bash -n` cannot catch
 # that (it parses but never expands) and the failure is non-fatal, so it
 # used to drop every macOS install silently onto the fallback list below.
-FCM_DEPS=()
+PLUGIN_DEPS=()
 _DEPS_OUT="$(mktemp)"
 "$PY" - "$CLONE_TMP/pyproject.toml" > "$_DEPS_OUT" <<'PYEOF' || true
 import sys
@@ -445,24 +445,19 @@ print("\n".join(d for d in deps if isinstance(d, str)))
 PYEOF
 while IFS= read -r _dep; do
   [ -n "$_dep" ] || continue
-  FCM_DEPS+=("$_dep")
+  PLUGIN_DEPS+=("$_dep")
 done < "$_DEPS_OUT"
 rm -f "$_DEPS_OUT"
 # END dep-read
 # A pm-layout Hermes gets nothing installed (see where it is detected above).
 # The dep-read still runs for it; it only reads pyproject.toml.
 if [ "$PM_LAYOUT" = 0 ]; then
-  if [ "${#FCM_DEPS[@]}" -eq 0 ]; then
-    # A pyproject parse hiccup must never leave the plugin without its hard
-    # dependency — fall back to the essential set.
-    #
-    # firebase-messaging must stay the fork here too. Installing the stock package
-    # would put it ahead of the vendored fork on sys.path, and the agent would
-    # connect, look healthy and never receive a push. Keep the ref in step with
-    # pyproject.toml and scripts/vendor-deps.sh.
+  if [ "${#PLUGIN_DEPS[@]}" -eq 0 ]; then
+    # A pyproject parse hiccup must never leave the plugin without its
+    # dependencies — fall back to the same set. Keep it in step with
+    # pyproject.toml.
     warn "could not read dependencies from pyproject.toml; using built-in defaults."
-    FCM_DEPS=(
-      "firebase-messaging @ git+https://github.com/filament-dm/firebase-messaging.git@filament/integration"
+    PLUGIN_DEPS=(
       "httpx>=0.24"
       "structlog>=25.5.0,<26"
     )
@@ -487,7 +482,7 @@ if [ "$PM_LAYOUT" = 0 ]; then
   CONSTRAINTS=""
   if [ "$SEALED" = 1 ]; then
     CONSTRAINTS="$(mktemp)"
-    _direct_names="$(printf '%s\n' "${FCM_DEPS[@]}" \
+    _direct_names="$(printf '%s\n' "${PLUGIN_DEPS[@]}" \
       | sed -E 's/^[[:space:]]*([A-Za-z0-9_.-]+).*/\1/' | tr 'A-Z_.' 'a-z--')"
     "$UV" pip freeze --python "$PY" 2>/dev/null \
       | grep -E '^[A-Za-z0-9_.-]+==' \
@@ -503,14 +498,14 @@ if [ "$PM_LAYOUT" = 0 ]; then
     fi
   fi
   if ! "$UV" pip install --upgrade ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
-      ${CONSTRAINT_ARGS[@]+"${CONSTRAINT_ARGS[@]}"} "${FCM_DEPS[@]}"; then
+      ${CONSTRAINT_ARGS[@]+"${CONSTRAINT_ARGS[@]}"} "${PLUGIN_DEPS[@]}"; then
     # The venv's pins and the plugin's requirements can't both hold — a
     # genuine conflict. A broken Filament is worse than a shadowed venv
     # package, so install unconstrained and say what happened.
     [ "${#CONSTRAINT_ARGS[@]}" -gt 0 ] || err "dependency install failed."
     warn "the plugin's dependencies conflict with versions already in $VENV; \
   installing unconstrained into $LAZY_TARGET (these copies shadow the venv's)."
-    "$UV" pip install --upgrade ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} "${FCM_DEPS[@]}" \
+    "$UV" pip install --upgrade ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} "${PLUGIN_DEPS[@]}" \
       || err "dependency install failed."
   fi
   [ -z "$CONSTRAINTS" ] || rm -f "$CONSTRAINTS"

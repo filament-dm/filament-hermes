@@ -1,19 +1,19 @@
-"""Tests for inbound media handling (ENG-603).
+"""Tests for inbound media handling.
 
-DirectPusher push payloads never include attachment info: an uncaptioned
-image/file arrives with ``branch.content == null`` and a captioned one carries
-only the caption text. These tests cover the two halves of the fix:
+A message's text never mentions its attachments: an uncaptioned image has no
+text at all, and a captioned one carries only the caption. These tests cover
+how the adapter tells the agent an attachment exists:
 
-  1. ``fcm_client._build_push_message`` flags contentless payloads via
-     ``has_content=False`` instead of silently producing an empty body.
-  2. The adapter fetches the event via ``get_thread`` and annotates the
-     agent-facing text with an ``[attachment: ...]`` note (with a generic
-     non-text fallback when the lookup can't confirm media).
+  1. A work item's row carries its attachment descriptors (``media``), and the
+     adapter builds an ``[attachment: ...]`` note from them with no fetch.
+  2. A message that does not say fetches the event via ``get_thread`` and is
+     annotated the same way (with a generic non-text fallback when the lookup
+     can't confirm media).
 
-Modules are loaded standalone (same pattern as ``test_fcm_receiver_death``):
+Modules are loaded standalone (same pattern as ``test_poll_adapter``):
 importing the package would pull in the Hermes ``gateway`` package, which
-isn't present in a bare test environment, so ``firebase_messaging`` and the
-Hermes gateway modules are stubbed first.
+isn't present in a bare test environment, so the Hermes gateway modules are
+stubbed first.
 """
 
 import asyncio
@@ -26,15 +26,10 @@ from pathlib import Path
 _PKG_DIR = Path(__file__).resolve().parent.parent / "hermes_filament_fcm"
 
 
-# ── Stubs for firebase_messaging and the Hermes gateway modules ─────
+# ── Stubs for the Hermes gateway modules ─────
 
 
 def _install_stubs() -> None:
-    fb = types.ModuleType("firebase_messaging")
-    fb.FcmPushClient = type("FcmPushClient", (), {})
-    fb.FcmRegisterConfig = type("FcmRegisterConfig", (), {})
-    sys.modules["firebase_messaging"] = fb
-
     agent_pkg = types.ModuleType("agent")
     async_utils = types.ModuleType("agent.async_utils")
     async_utils.safe_schedule_threadsafe = lambda coro, loop, log_message="": None
@@ -99,7 +94,7 @@ def _load_modules():
     sys.modules["hermes_filament_fcm"] = pkg
     for name in (
         "credentials",
-        "fcm_client",
+        "poll_transport",
         "filament_api",
         "framing",
         "reactive",
@@ -113,65 +108,14 @@ def _load_modules():
         sys.modules[f"hermes_filament_fcm.{name}"] = module
         spec.loader.exec_module(module)
     return (
-        sys.modules["hermes_filament_fcm.fcm_client"],
+        sys.modules["hermes_filament_fcm.poll_transport"],
         sys.modules["hermes_filament_fcm.adapter"],
         sys.modules["hermes_filament_fcm.media_tool"],
         sys.modules["hermes_filament_fcm.framing"],
     )
 
 
-fcm_client, adapter, media_tool, framing = _load_modules()
-
-
-# ── Payload parsing: has_content ─────────────────────────────────────
-
-
-def _envelope(branch_content_present: bool, content=None, extra_branch=None):
-    branch = {
-        "type": "channel_message",
-        "event_id": "$evt",
-        "channel": "general",
-        "sender": "Alice",
-        "sender_id": "@alice:example.org",
-    }
-    if branch_content_present:
-        branch["content"] = content
-    if extra_branch:
-        branch.update(extra_branch)
-    return fcm_client.Envelope(
-        payload={"event_id": "$evt", "room_id": "!room"},
-        branch=branch,
-        branch_type="channel_message",
-    )
-
-
-def test_text_content_has_content_true():
-    msg = fcm_client._build_push_message(
-        _envelope(True, {"type": "text", "text": "hello"})
-    )
-    assert msg.body == "hello"
-    assert msg.has_content is True
-
-
-def test_null_content_flags_media_message():
-    """content=null is how DirectPusher sends an uncaptioned attachment."""
-    msg = fcm_client._build_push_message(_envelope(True, None))
-    assert msg.body == ""
-    assert msg.has_content is False
-
-
-def test_legacy_body_has_content_true():
-    msg = fcm_client._build_push_message(
-        _envelope(False, extra_branch={"body": "legacy"})
-    )
-    assert msg.body == "legacy"
-    assert msg.has_content is True
-
-
-def test_missing_content_and_body_defaults_to_empty_text():
-    msg = fcm_client._build_push_message(_envelope(False))
-    assert msg.body == ""
-    assert msg.has_content is True
+poll_transport, adapter, media_tool, framing = _load_modules()
 
 
 # ── framing.summarize_media formatting ───────────────────────────────
@@ -242,13 +186,13 @@ class _FakeAPI:
 
 
 def _make_adapter(api):
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a._filament_api = api
     return a
 
 
-def _push_msg(body="", has_content=True, event_id="$evt", has_media=None):
-    return fcm_client.PushMessage(
+def _push_msg(body="", has_content=True, event_id="$evt", has_media=None, media=None):
+    return poll_transport.PushMessage(
         event_id=event_id,
         room_id="!room",
         room_name="general",
@@ -256,13 +200,13 @@ def _push_msg(body="", has_content=True, event_id="$evt", has_media=None):
         sender_display_name="Alice",
         body=body,
         is_direct=False,
-        branch_type="channel_message",
         thread_id=None,
         is_mention=False,
         is_everyone_mention=False,
         raw={},
         has_content=has_content,
         has_media=has_media,
+        media=media,
     )
 
 
@@ -499,7 +443,7 @@ def test_api_download_media_raises_on_error_and_leaves_no_file(tmp_path):
 
 
 def test_server_says_no_media_skips_the_fetch():
-    """A push flagged has_media=False needs no get_thread."""
+    """A message flagged has_media=False needs no get_thread."""
     api = _FakeAPI(thread={"root": {"event_id": "$evt", "media": _MEDIA}})
     note = asyncio.run(
         _make_adapter(api)._media_note(_push_msg(body="hi", has_media=False))
@@ -533,8 +477,23 @@ def test_an_older_server_without_the_flag_fetches_as_before():
     assert api.calls == ["$evt"]
 
 
-def test_push_flags_parse_as_optional_booleans():
-    assert fcm_client._optional_flag(True) is True
-    assert fcm_client._optional_flag(False) is False
-    assert fcm_client._optional_flag(None) is None
-    assert fcm_client._optional_flag("true") is None
+def test_a_rows_descriptors_build_the_note_without_a_fetch():
+    api = _FakeAPI(thread={"root": {"event_id": "$evt", "media": []}})
+    note = asyncio.run(
+        _make_adapter(api)._media_note(
+            _push_msg(body="look", has_media=True, media=_MEDIA)
+        )
+    )
+    assert "photo.png" in note
+    assert api.calls == []
+
+
+def test_a_row_without_text_or_describable_media_still_notes_something_arrived():
+    api = _FakeAPI(thread={"root": {"event_id": "$evt", "media": _MEDIA}})
+    note = asyncio.run(
+        _make_adapter(api)._media_note(
+            _push_msg(has_content=False, has_media=True, media=[])
+        )
+    )
+    assert note == framing.NON_TEXT_NOTICE
+    assert api.calls == []

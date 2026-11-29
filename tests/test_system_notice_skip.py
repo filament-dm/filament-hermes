@@ -12,7 +12,7 @@ policy is stubbed to always wake, and ``_wake`` is a recorder. The
 
 Modules are loaded standalone (same pattern as ``test_media_notes``): importing
 the package pulls in the Hermes ``gateway`` package, absent in a bare test env,
-so ``firebase_messaging`` and the Hermes gateway modules are stubbed first.
+so the Hermes gateway modules are stubbed first.
 """
 
 import asyncio
@@ -25,11 +25,6 @@ _PKG_DIR = Path(__file__).resolve().parent.parent / "hermes_filament_fcm"
 
 
 def _install_stubs() -> None:
-    fb = types.ModuleType("firebase_messaging")
-    fb.FcmPushClient = type("FcmPushClient", (), {})
-    fb.FcmRegisterConfig = type("FcmRegisterConfig", (), {})
-    sys.modules["firebase_messaging"] = fb
-
     agent_pkg = types.ModuleType("agent")
     async_utils = types.ModuleType("agent.async_utils")
     async_utils.safe_schedule_threadsafe = lambda coro, loop, log_message="": None
@@ -83,7 +78,13 @@ def _load_modules():
     pkg = types.ModuleType("hermes_filament_fcm")
     pkg.__path__ = [str(_PKG_DIR)]
     sys.modules["hermes_filament_fcm"] = pkg
-    for name in ("credentials", "fcm_client", "filament_api", "reactive", "adapter"):
+    for name in (
+        "credentials",
+        "poll_transport",
+        "filament_api",
+        "reactive",
+        "adapter",
+    ):
         spec = importlib.util.spec_from_file_location(
             f"hermes_filament_fcm.{name}", _PKG_DIR / f"{name}.py"
         )
@@ -91,12 +92,12 @@ def _load_modules():
         sys.modules[f"hermes_filament_fcm.{name}"] = module
         spec.loader.exec_module(module)
     return (
-        sys.modules["hermes_filament_fcm.fcm_client"],
+        sys.modules["hermes_filament_fcm.poll_transport"],
         sys.modules["hermes_filament_fcm.adapter"],
     )
 
 
-fcm_client, adapter = _load_modules()
+poll_transport, adapter = _load_modules()
 
 _HOST = "filament.example"
 _AGENT = f"@d_agent:{_HOST}"
@@ -136,7 +137,7 @@ class _NoopServerConfig:
 
 
 def _make_adapter():
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a._user_id = _AGENT
     a._cc_room_id = None
     a._wake_policy = _AlwaysWakePolicy()
@@ -166,7 +167,7 @@ def _make_adapter():
 
 
 def _push_from(sender: str):
-    return fcm_client.PushMessage(
+    return poll_transport.PushMessage(
         event_id="$evt",
         room_id="!welcome",
         room_name="Welcome",
@@ -174,7 +175,6 @@ def _push_from(sender: str):
         sender_display_name="Someone",
         body="Alice vouched for Bob to join the loop",
         is_direct=False,
-        branch_type="channel_message",
         thread_id=None,
         is_mention=False,
         is_everyone_mention=False,

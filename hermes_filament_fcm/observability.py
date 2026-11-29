@@ -2,7 +2,7 @@
 
 ``structlog`` is a real dependency (declared in pyproject, shipped in the
 plugin's vendor/ tree), but it is imported **defensively** here: this module is
-pulled in at plugin-load time (the adapter and fcm_client create a module-level
+pulled in at plugin-load time (the adapter and the API client create a module-level
 logger), so a hard ``import structlog`` would make the whole plugin fail to load
 if the dependency is ever missing — an incomplete plugin tree, or a checkout run
 without its environment. Instead we fall back to a small stdlib-logging shim so
@@ -86,12 +86,9 @@ def _configure_structlog() -> None:
                     "installation_id",
                     "gateway_instance_id",
                     "connect_attempt_id",
-                    "fcm_client_id",
-                    "push_receive_id",
                     "turn_id",
                     "call_origin",
                     "trigger_event_id",
-                    "persistent_id",
                 ],
                 sort_keys=True,
             ),
@@ -109,12 +106,9 @@ _CONTEXT_KEYS = {
     "installation_id",
     "gateway_instance_id",
     "connect_attempt_id",
-    "fcm_client_id",
-    "push_receive_id",
     "turn_id",
     "call_origin",
     "trigger_event_id",
-    "persistent_id",
 }
 
 
@@ -130,7 +124,7 @@ def new_id(prefix: str) -> str:
 
 
 def fingerprint(value: str | None, *, size: int = 12) -> str | None:
-    """Stable non-secret fingerprint for tokens/pushkeys/opaque identifiers."""
+    """Stable non-secret fingerprint for tokens and opaque identifiers."""
     if not value:
         return None
     return sha256(value.encode("utf-8")).hexdigest()[:size]

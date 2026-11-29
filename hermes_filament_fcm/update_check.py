@@ -11,7 +11,7 @@ operators watching logs see it too).
 Set FILAMENT_DISABLE_UPDATE_CHECK=true to turn the whole thing off (e.g.
 air-gapped deployments, or devs running a checkout).
 
-The "already reminded" marker is persisted next to the FCM credentials
+The "already reminded" marker is persisted in the plugin's state directory
 (update_notice.json in the CredentialStore directory) so gateway restarts
 don't re-nag.
 """

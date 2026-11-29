@@ -36,6 +36,7 @@ from hermes_cli.setup import (
 )
 
 from .filament_api import FilamentAPI
+from .retired_settings import RETIRED_SETTINGS
 
 # PyYAML on the venv-layout Hermes every existing host runs. Hermes on its newer
 # pm-managed layout no longer ships PyYAML and routes all YAML through its own
@@ -48,23 +49,6 @@ except ImportError:
     import hermes_yaml as yaml
 
 PRODUCTION_MCP_URL = "https://api.filament.dm/mcp/agents"
-
-# The Firebase project the gateway registers with. It must be the same project
-# the homeserver pushes from, or FCM rejects every token as cross-project and
-# the agent is never woken — it connects, looks healthy, and silently answers
-# nothing. The plugin defaults to production (see fcm_client), so only other
-# homeservers export these; persist them like FILAMENT_MCP_URL below, because
-# the gateway starts from .env and never sees the installer's environment.
-_FIREBASE_ENV_KEYS = (
-    "FILAMENT_FIREBASE_PROJECT_ID",
-    "FILAMENT_FIREBASE_API_KEY",
-    "FILAMENT_FIREBASE_APP_ID",
-    "FILAMENT_FIREBASE_SENDER_ID",
-)
-
-# Carried through to .env the same way, so `FILAMENT_TRANSPORT=poll hermes
-# filament login ...` leaves a gateway that polls (see poll_transport.py).
-_CARRIED_ENV_KEYS = (*_FIREBASE_ENV_KEYS, "FILAMENT_TRANSPORT")
 
 
 def _find_hermes_home() -> Path:
@@ -416,7 +400,7 @@ def _run_interactive_setup() -> bool | None:
     declined to touch an already-working configuration (a no-op, not a
     failure), and ``False`` when setup was aborted or finalization failed.
     """
-    print_header("Filament (FCM)")
+    print_header("Filament")
 
     # The app's one-line connect command exports the agent token as
     # CONNECT_TOKEN, so the whole flow is a single paste with no token prompt.
@@ -424,13 +408,11 @@ def _run_interactive_setup() -> bool | None:
 
     existing_token = get_env_value("FILAMENT_MCP_TOKEN")
     if existing_token and not connect_token:
-        print_info(
-            f"Filament FCM: already configured (token: {existing_token[:12]}...)"
-        )
+        print_info(f"Filament: already configured (token: {existing_token[:12]}...)")
         if not prompt_yes_no("Reconfigure?", False):
             return None
 
-    print_info("Connect Hermes to Filament via FCM push notifications.")
+    print_info("Connect Hermes to Filament.")
     if not connect_token:
         print_info("You'll need an MCP agent token — see the README for how to")
         print_info("generate one using the token exchange endpoint.")
@@ -474,12 +456,7 @@ def _run_interactive_setup() -> bool | None:
     save_env_value("FILAMENT_HOME_ROOM", "")
     _default_data_users()
 
-    # Carry the Firebase project through to the gateway (see _FIREBASE_ENV_KEYS),
-    # and the transport choice with it.
-    for key in _CARRIED_ENV_KEYS:
-        value = (get_env_value(key) or "").strip()
-        if value:
-            save_env_value(key, value)
+    _drop_retired_settings()
 
     # Seed FILAMENT_CONTROL_USERS with the principal we learned from get_self.
     # It is the platform's allowed_users_env, so the gateway admits these senders
@@ -537,6 +514,24 @@ def _run_interactive_setup() -> bool | None:
     return True
 
 
+def _drop_retired_settings() -> None:
+    """Remove from this profile's .env the settings the plugin no longer
+    reads (see retired_settings.py), while the connect rewrites it anyway.
+    The gateway ignores them either way; this only tidies .env."""
+    try:
+        from hermes_cli.config import load_env  # noqa: PLC0415
+    except ImportError:
+        return
+    saved = load_env()
+    dropped = [key for key in RETIRED_SETTINGS if (saved.get(key) or "").strip()]
+    for key in dropped:
+        remove_env_value(key)
+    if dropped:
+        print_info(
+            f"Removed settings this plugin no longer reads: {', '.join(dropped)}"
+        )
+
+
 def _default_data_users() -> None:
     """Write the gateway's admit-everyone default into this profile's .env,
     unless it already holds a choice. ``register()`` defaults it in the
@@ -564,15 +559,7 @@ def _persist(token: str, url: str, principal_id: str | None) -> None:
     save_env_value("FILAMENT_HOME_ROOM", "")
     _default_data_users()
 
-    # Carry the Firebase project through, as the interactive path does (see
-    # _FIREBASE_ENV_KEYS). Against a non-production homeserver these come from
-    # the invoking environment, and a gateway that starts without them registers
-    # with the wrong project: it connects, looks healthy, and is never woken.
-    # FILAMENT_TRANSPORT rides along the same way.
-    for key in _CARRIED_ENV_KEYS:
-        value = (get_env_value(key) or "").strip()
-        if value:
-            save_env_value(key, value)
+    _drop_retired_settings()
 
     # The principal alone, matching what the interactive path writes on this
     # same (CONNECT_TOKEN) branch. That path also prompts for extra commanders,
@@ -636,7 +623,7 @@ def connect(
 
     resolved = _resolve_mcp_url(url)
 
-    print_header("Filament (FCM)")
+    print_header("Filament")
 
     # Validate before touching anything. A rejected or abandoned token must
     # leave the existing configuration working — and the migration below
@@ -685,7 +672,7 @@ def login(
             flow=flow,
             out=print_info,
             open_browser=open_browser,
-            # Per profile, beside the FCM identity: it outlives a lost token.
+            # Per profile, in the plugin's state: it outlives a lost token.
             client_file=default_state_dir() / OAUTH_CLIENT_FILE,
         )
     except LoginError as exc:
