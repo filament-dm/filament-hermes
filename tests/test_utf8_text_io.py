@@ -10,7 +10,8 @@ import ast
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent.parent
-_SOURCES = sorted((_ROOT / "hermes_filament_fcm").glob("*.py")) + [_ROOT / "__init__.py"]
+_PACKAGE = _ROOT / "hermes_filament_fcm"
+_SOURCES = [*sorted(_PACKAGE.glob("*.py")), _ROOT / "__init__.py"]
 
 _BINARY = {"rb", "wb", "ab", "r+b", "w+b"}
 
@@ -20,7 +21,11 @@ def _kw(call: ast.Call, name: str) -> ast.keyword | None:
 
 
 def _mode(call: ast.Call) -> str:
-    arg = call.args[1] if len(call.args) > 1 else getattr(_kw(call, "mode"), "value", None)
+    arg = (
+        call.args[1]
+        if len(call.args) > 1
+        else getattr(_kw(call, "mode"), "value", None)
+    )
     return arg.value if isinstance(arg, ast.Constant) else "r"
 
 
@@ -32,7 +37,11 @@ def _offenders() -> list[str]:
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
-            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            name = (
+                func.attr
+                if isinstance(func, ast.Attribute)
+                else getattr(func, "id", "")
+            )
             needs = False
             if name == "open" and not isinstance(func, ast.Attribute):
                 needs = _mode(node) not in _BINARY
@@ -40,7 +49,10 @@ def _offenders() -> list[str]:
                 needs = True
             elif name in ("run", "Popen", "popen", "check_output"):
                 text = _kw(node, "text")
-                needs = isinstance(getattr(text, "value", None), ast.Constant) and text.value.value is True
+                needs = (
+                    isinstance(getattr(text, "value", None), ast.Constant)
+                    and text.value.value is True
+                )
             if needs and _kw(node, "encoding") is None:
                 found.append(f"{path.relative_to(_ROOT)}:{node.lineno} {name}")
     return found
