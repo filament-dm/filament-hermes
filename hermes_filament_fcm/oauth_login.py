@@ -127,7 +127,7 @@ class ClientStore:
         if self._path is None:
             return {}
         try:
-            doc = json.loads(self._path.read_text())
+            doc = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         return doc if isinstance(doc, dict) else {}
@@ -150,7 +150,7 @@ class ClientStore:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(doc, indent=2))
+            tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
             os.replace(tmp, self._path)
         except OSError:
             # Only costs the next login its agent: it falls back to the app's

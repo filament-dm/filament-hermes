@@ -118,7 +118,7 @@ class CredentialStore:
         if not path.exists():
             return None
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             logger.warning("Failed to read %s", path, exc_info=True)
@@ -128,7 +128,7 @@ class CredentialStore:
         self._ensure_dir()
         path = self._dir / filename
         try:
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
             logger.debug("Wrote %s", path)
         except Exception:
@@ -243,14 +243,14 @@ class CredentialStore:
         try:
             agents: list[str] = []
             if path.exists():
-                with open(path) as f:
+                with open(path, encoding="utf-8") as f:
                     data = json.load(f)
                 agents = [a for a in data["agents"] if isinstance(a, str)]
             if agent_user_id in agents:
                 return False
             self._ensure_dir()
             tmp = path.with_name(path.name + ".tmp")
-            with open(tmp, "w") as f:
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"agents": [*agents, agent_user_id]}, f, indent=2)
             os.replace(tmp, path)
             return True

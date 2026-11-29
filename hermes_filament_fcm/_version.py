@@ -59,7 +59,7 @@ def _version_from_local_pyproject() -> str | None:
     """
     try:
         pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
-        return version_from_pyproject(pyproject.read_text())
+        return version_from_pyproject(pyproject.read_text(encoding="utf-8"))
     except Exception:
         return None
 
