@@ -485,8 +485,9 @@ def look_around_prompt(owner_name: str | None) -> str:
         f'"{LOOK_AROUND_OPENING}." and one sentence that sums up what '
         "Filament really is, as you see it. Then list the four to seven "
         "differences you find most significant, most important first, as a "
-        "numbered list. Each item is one bold sentence that states the "
-        "difference, and nothing else: no explanation under it, and no tool, "
+        "numbered list. Each item is one plain sentence, not bold, that "
+        "states the difference, and nothing else: no explanation under it, "
+        "and no tool, "
         "field or setting names. Close with one line offering to say more "
         "about any of them. Keep the whole message short enough to read at a "
         "glance. Write like an expert talking to a curious colleague: "
