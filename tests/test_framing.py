@@ -441,7 +441,7 @@ def test_wake_signal_survives_a_non_string_group():
         trigger="mention",
         target_event_id=None,
     )
-    assert "group: 7" in signal
+    assert "community: 7" in signal
 
 
 def test_wake_policy_prompt_channel_gloss_names_the_threaded_exception():
