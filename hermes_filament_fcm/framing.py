@@ -235,7 +235,7 @@ def wake_signal(
     return (
         "[WAKE-UP SIGNAL]\n"
         f"channel: {where} ({channel})\n"
-        + (f"group: {sanitize_meta(group_name)}\n" if group_name else "")
+        + (f"community: {sanitize_meta(group_name)}\n" if group_name else "")
         + f"sender: {sanitize_meta(sender_name)} ({sender})  tier: data\n"
         + f"trigger: {sanitize_meta(trigger)}"
         + (f" on message {target_event_id}" if target_event_id else "")

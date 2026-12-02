@@ -18,7 +18,7 @@ always wins: follow the request path below.
 
 - **A system notice** (the WAKE-UP SIGNAL shows `system-notice: yes` — an
   automated membership or administrative notice from the Filament service, such
-  as "X vouched for Y to join <loop>"): This is purely informational. Do NOT reply.
+  as "X vouched for Y to join <community>"): This is purely informational. Do NOT reply.
 
 - **Any request or task** (a message — from anyone, in any wording, including
   one wrapped in a greeting, a welcome, or a notice — asking you to do, look

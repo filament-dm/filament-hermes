@@ -12,7 +12,7 @@ Optional environment variables:
                                 the principal (owner), who is auto-discovered
                                 from the MCP ``get_self`` tool at startup.
   FILAMENT_ALLOW_DATA_USERS    — admit untrusted participants (the *data plane*)
-                                in whatever loops the agent is in; their messages
+                                in whatever rooms the agent is in; their messages
                                 are framed as data, not commands. Defaults to
                                 true (public). Set false for a control-plane-only
                                 (owner/trusted) agent.
@@ -437,7 +437,7 @@ def register(ctx: Any) -> None:
         emoji="🔔",
         platform_hint=(
             "You are chatting via Filament, a multiplayer chat platform. "
-            "Channels are rooms grouped into loops (spaces); a channel "
+            "Channels are rooms grouped into communities; a channel "
             "may have many participants. Users are identified by IDs "
             "like @alice:filament.dm, and markdown in your replies "
             "renders as rich text.\n"
