@@ -743,7 +743,7 @@ SERVER_GUIDE_SKILL = "filament-links"
 SERVER_GUIDE_POINTER = (
     "[WRITING LINKS] Never put a raw room or user id in a message people read. "
     "Member (an @-mention): [Name](member:@user:server). "
-    "Channel: [name](channel:!room:server). Group: [name](group:!space:server). "
+    "Channel: [name](channel:!room:server). Community: [name](group:!space:server). "
     "Message: [words](message:$event_id). "
     f"The `{SERVER_GUIDE_SKILL}` skill has the full guide if you need more."
 )
@@ -807,7 +807,7 @@ def write_server_guide_skill(text: str, hermes_home: Path | None = None) -> bool
         "---\n"
         f"name: {SERVER_GUIDE_SKILL}\n"
         'description: "Writing Filament links: @-mention a member, link a '
-        'channel, group or message, and the ids each one takes."\n'
+        'channel, community or message, and the ids each one takes."\n'
         "version: 1.0.0\n"
         "author: Filament\n"
         "---\n\n"
