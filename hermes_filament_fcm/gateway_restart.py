@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import json
 import os
 import shutil
@@ -167,15 +168,21 @@ def child_env(home: Path, environ=None) -> dict[str, str]:
 
 
 def hermes_argv() -> list[str]:
-    """How to invoke the Hermes CLI: ``hermes`` on PATH, else this process's
-    own entry script when it is one (an agent's terminal can lack the PATH
-    entry the installer added)."""
+    """Find the Hermes CLI even when its interpreter's bin dir is off PATH."""
     found = shutil.which("hermes")
     if found:
         return [found]
     script = sys.argv[0] if sys.argv else ""
     if os.path.basename(script).startswith("hermes") and os.path.isfile(script):
         return [script]
+    launcher = Path(sys.executable).with_name("hermes")
+    if launcher.is_file() and os.access(launcher, os.X_OK):
+        return [str(launcher)]
+    try:
+        if importlib.util.find_spec("hermes_cli.main") is not None:
+            return [sys.executable, "-m", "hermes_cli.main"]
+    except (ImportError, ValueError):
+        pass
     return ["hermes"]
 
 
@@ -920,6 +927,16 @@ def schedule(
     # support plugin CLI commands. Use the running plugin copy directly.
     argv = [sys.executable, str(Path(__file__).resolve()), *flags]
     argv += ["--after-pid", str(after_pid)]
+    env = child_env(home)
+    entry = Path(sys.argv[0]) if sys.argv else None
+    if entry and entry.name == "main.py" and entry.parent.name == "hermes_cli":
+        # Executing the helper file replaces the source checkout on sys.path
+        # when the gateway was launched via python -m from that checkout.
+        source = str(entry.resolve().parent.parent)
+        pythonpath = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            os.pathsep.join((source, pythonpath)) if pythonpath else source
+        )
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
@@ -930,7 +947,7 @@ def schedule(
             start_new_session=True,
             timeout=10,
             check=True,
-            env=child_env(home),
+            env=env,
         )
     except (subprocess.SubprocessError, OSError):
         return None

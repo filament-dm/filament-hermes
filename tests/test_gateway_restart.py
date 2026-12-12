@@ -250,6 +250,33 @@ class TestPinning:
             "HERMES_HOME": "/h",
         }
 
+    def test_uses_the_interpreters_launcher_off_path(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PATH", "")
+        monkeypatch.setattr(sys, "argv", ["/source/hermes_cli/main.py"])
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+        launcher = tmp_path / "hermes"
+        launcher.touch(mode=0o700)
+        assert gr.hermes_argv() == [str(launcher)]
+
+    def test_runs_the_cli_module_without_a_launcher(self, tmp_path, monkeypatch):
+        cli = tmp_path / "hermes_cli"
+        cli.mkdir()
+        (cli / "__init__.py").touch()
+        (cli / "main.py").write_text("import sys\nprint(' '.join(sys.argv[1:]))\n")
+        interpreter = tmp_path / "python"
+        interpreter.symlink_to(sys.executable)
+        monkeypatch.setenv("PATH", "")
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+        monkeypatch.syspath_prepend(str(tmp_path))
+        monkeypatch.delitem(sys.modules, "hermes_cli", raising=False)
+        monkeypatch.delitem(sys.modules, "hermes_cli.main", raising=False)
+        monkeypatch.setattr(sys, "argv", [str(cli / "main.py")])
+        monkeypatch.setattr(sys, "executable", str(interpreter))
+        home = tmp_path / "home"
+        code, output = gr.RealHost(home).hermes("gateway", "status", timeout=5)
+        assert code == 0, output
+        assert output.strip() == "-p default gateway status"
+
 
 # ── Restarting each kind ─────────────────────────────────────────────
 
@@ -640,7 +667,11 @@ class TestLeaveRestartHelper:
         gateway = tmp_path / "gateway"
         gateway.mkdir()
         (gateway / "status.py").write_text("def get_running_pid(): return 4242\n")
-        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+        cli = tmp_path / "hermes_cli"
+        cli.mkdir()
+        (cli / "main.py").touch()
+        monkeypatch.setattr(sys, "argv", [str(cli / "main.py")])
+        monkeypatch.delenv("PYTHONPATH", raising=False)
         monkeypatch.setenv("PATH", "")
         monkeypatch.setenv("INVOCATION_ID", "inherited")
         monkeypatch.setattr(gr, "hermes_argv", lambda: pytest.fail("used plugin CLI"))
