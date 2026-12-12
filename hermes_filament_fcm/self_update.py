@@ -353,7 +353,7 @@ def request_gateway_restart() -> bool:
     What brings the gateway back is decided by
     ``gateway_restart.proven_supervisor``, not guessed from the environment:
     with a supervisor the gateway exits for it (exit 75); without one, on
-    POSIX the adapter leaves ``hermes filament restart --ensure`` behind
+    POSIX the adapter leaves a restart helper behind
     (``leave_restart_helper``), and on other platforms the runner leaves
     its own detached helper. The old guess took any ``INVOCATION_ID`` or
     container for a supervisor, so gateways started by hand under systemd

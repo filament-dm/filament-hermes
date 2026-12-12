@@ -190,10 +190,11 @@ def test_handler_propagates_failure_codes(monkeypatch, code):
 
 
 def _stub_restart(monkeypatch, code=0):
+    gateway_restart = importlib.import_module("hermes_filament_fcm.gateway_restart")
     calls = []
-    stub = types.ModuleType("hermes_filament_fcm.gateway_restart")
-    stub.run = lambda **kwargs: calls.append(kwargs) or code
-    monkeypatch.setitem(sys.modules, "hermes_filament_fcm.gateway_restart", stub)
+    monkeypatch.setattr(
+        gateway_restart, "run", lambda **kwargs: calls.append(kwargs) or code
+    )
     return calls
 
 

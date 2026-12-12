@@ -8,7 +8,6 @@ hermes filament restart
 
 from __future__ import annotations
 
-import argparse
 import logging
 from typing import Any
 
@@ -17,6 +16,8 @@ logger = logging.getLogger("gateway.filament_fcm")
 
 def _setup(parser: Any) -> None:
     """Build the argparse tree. Called by Hermes with our subparser."""
+    from .gateway_restart import add_restart_arguments  # noqa: PLC0415
+
     sub = parser.add_subparsers(dest="filament_command", metavar="<command>")
 
     connect = sub.add_parser(
@@ -100,35 +101,7 @@ def _setup(parser: Any) -> None:
             "agent's terminal), it restarts from outside it once the turn ends."
         ),
     )
-    restart.add_argument(
-        "--wait",
-        type=float,
-        default=900,
-        metavar="SECONDS",
-        help="how long to wait for running turns to end (default: 900)",
-    )
-    restart.add_argument(
-        "--ensure",
-        action="store_true",
-        help="only start the gateway when none is running; never restart one",
-    )
-    restart.add_argument(
-        "--grace",
-        type=float,
-        default=20,
-        metavar="SECONDS",
-        help="with --ensure: how long to give a supervisor to bring an exited "
-        "gateway back first (default: 20)",
-    )
-    # Internal: set by the copy that runs outside the gateway.
-    restart.add_argument("--after-pid", type=int, default=None, help=argparse.SUPPRESS)
-    restart.add_argument(
-        "--after-timeout", type=float, default=120, help=argparse.SUPPRESS
-    )
-    restart.add_argument("--settle", type=float, default=0, help=argparse.SUPPRESS)
-    restart.add_argument(
-        "--install-service", action="store_true", help=argparse.SUPPRESS
-    )
+    add_restart_arguments(restart)
     # Internal, from plugin versions before `restart`: a login started inside
     # the gateway ran this to restart it from outside.
     handoff = sub.add_parser("gateway-handoff")
@@ -148,17 +121,9 @@ def _handler(args: Any) -> int:
             restart=not args.no_restart,
         )
     if command == "restart":
-        from .gateway_restart import run  # noqa: PLC0415
+        from .gateway_restart import run_from_args  # noqa: PLC0415
 
-        return run(
-            after_pid=args.after_pid,
-            after_timeout=args.after_timeout,
-            settle=args.settle,
-            service=args.install_service,
-            only_start=args.ensure,
-            grace_s=args.grace,
-            wait_s=args.wait,
-        )
+        return run_from_args(args)
     if command == "gateway-handoff":
         from .gateway_restart import run  # noqa: PLC0415
 

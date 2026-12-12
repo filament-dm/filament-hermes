@@ -171,7 +171,7 @@ def _leave_restart_helper() -> None:
     ``/fil-upgrade`` and Hermes's own ``/restart`` both stop the gateway with
     ``request_restart``. When that exits for a supervisor (Hermes's
     ``/restart`` takes any INVOCATION_ID or container for one) and none is
-    proven to exist, ``hermes filament restart --ensure`` is left running
+    proven to exist, the restart helper is left running
     outside the gateway to start the new one (``leave_restart_helper``).
     Best-effort: a stop must never fail over it."""
     try:

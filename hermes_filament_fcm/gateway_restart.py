@@ -54,6 +54,7 @@ Stdlib-only at import. Hermes's modules are imported inside ``RealHost`` (and
 
 from __future__ import annotations
 
+import argparse
 import importlib
 import json
 import os
@@ -902,7 +903,7 @@ def inside_gateway(host, *, ancestors=None, command=None) -> bool:
 def schedule(
     home: Path, flags: list[str], *, after_pid: int, log: Path | None = None
 ) -> Path | None:
-    """Start ``hermes filament restart <flags> --after-pid <after_pid>``
+    """Start the restart helper with this Hermes Python interpreter
     outside this process tree; its log path, or None if it could not start.
 
     ``sh`` backgrounds it and exits at once, so the helper is reparented to
@@ -911,7 +912,9 @@ def schedule(
     if os.name != "posix":
         return None
     log = log or home / "logs" / HELPER_LOG
-    argv = [*hermes_argv(), *pin_args(home), "filament", "restart", *flags]
+    # The host profile may lack Filament, and older Hermes versions do not
+    # support plugin CLI commands. Use the running plugin copy directly.
+    argv = [sys.executable, str(Path(__file__).resolve()), *flags]
     argv += ["--after-pid", str(after_pid)]
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -1039,7 +1042,7 @@ def leave_restart_helper(
 ) -> str | None:
     """Called in the gateway as it stops. When the stop is a restart that
     exits for a supervisor and no supervisor is proven to exist, start
-    ``hermes filament restart --ensure`` outside the gateway: once this
+    the ensure helper outside the gateway: once this
     process exits it waits ``SUPERVISOR_GRACE_S`` for a supervisor, then
     starts a gateway itself. Returns the helper's log path, or None when none
     was needed or it could not start.
@@ -1091,3 +1094,54 @@ def claim_helper(home: Path, pid: int, *, now: float | None = None) -> bool:
 
 
 _HELPERS_LOCK = threading.Lock()
+
+
+def add_restart_arguments(parser: argparse.ArgumentParser) -> None:
+    """Arguments shared by the plugin CLI and its detached helper."""
+    parser.add_argument(
+        "--wait",
+        type=float,
+        default=WAIT_FOR_IDLE_S,
+        metavar="SECONDS",
+        help="how long to wait for running turns to end (default: 900)",
+    )
+    parser.add_argument(
+        "--ensure",
+        action="store_true",
+        help="only start the gateway when none is running; never restart one",
+    )
+    parser.add_argument(
+        "--grace",
+        type=float,
+        default=SUPERVISOR_GRACE_S,
+        metavar="SECONDS",
+        help="with --ensure: how long to give a supervisor to bring an exited "
+        "gateway back first (default: 20)",
+    )
+    # Internal: set by the copy that runs outside the gateway.
+    parser.add_argument("--after-pid", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--after-timeout", type=float, default=120, help=argparse.SUPPRESS
+    )
+    parser.add_argument("--settle", type=float, default=0, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--install-service", action="store_true", help=argparse.SUPPRESS
+    )
+
+
+def run_from_args(args: argparse.Namespace) -> int:
+    return run(
+        after_pid=args.after_pid,
+        after_timeout=args.after_timeout,
+        settle=args.settle,
+        service=args.install_service,
+        only_start=args.ensure,
+        grace_s=args.grace,
+        wait_s=args.wait,
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Filament gateway restart helper")
+    add_restart_arguments(parser)
+    sys.exit(run_from_args(parser.parse_args()))

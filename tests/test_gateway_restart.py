@@ -9,6 +9,7 @@ running, and how its CLI answers ``gateway restart`` / ``stop`` / ``ensure``
 
 import importlib.util
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -618,6 +619,32 @@ class TestLeaveRestartHelper:
         assert scheduled == [
             (Path(self.home), ["--ensure", "--after-timeout=2100"], 812)
         ]
+
+    def test_helper_runs_without_the_profiles_plugin_cli(self, tmp_path, monkeypatch):
+        gateway = tmp_path / "gateway"
+        gateway.mkdir()
+        (gateway / "status.py").write_text("def get_running_pid(): return 4242\n")
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+        monkeypatch.setenv("PATH", "")
+        monkeypatch.setenv("INVOCATION_ID", "inherited")
+        monkeypatch.setattr(gr, "hermes_argv", lambda: pytest.fail("used plugin CLI"))
+        real_run = subprocess.run
+
+        def run_helper(argv, *, env, **_kwargs):
+            assert env["HERMES_HOME"] == self.home
+            assert "INVOCATION_ID" not in env
+            assert argv[4:6] == [sys.executable, str(_PATH)]
+            result = real_run(
+                argv[4:], env=env, capture_output=True, text=True, timeout=5
+            )
+            assert result.returncode == 0, result.stderr
+            assert "Gateway running (pid 4242)" in result.stdout
+            assert "filament restart: running" in result.stdout
+
+        monkeypatch.setattr(gr.subprocess, "run", run_helper)
+        assert gr.schedule(
+            Path(self.home), ["--ensure", "--after-timeout=0"], after_pid=os.getpid()
+        )
 
     def test_one_helper_per_gateway_however_many_adapters_stop(self):
         # A host gateway serving two profiles disconnects two adapters.
