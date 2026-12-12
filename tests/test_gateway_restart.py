@@ -479,7 +479,22 @@ class TestInsideGateway:
 
 
 class TestRun:
-    def test_inside_the_gateway_it_hands_off_and_returns(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("options", "flags"),
+        [
+            (
+                {"service": True, "wait_s": 30.5, "handoff_settle": 20.25},
+                ["--wait=30.5", "--install-service", "--settle=20.25"],
+            ),
+            (
+                {"only_start": True, "grace_s": 0},
+                ["--wait=900", "--ensure", "--grace=0"],
+            ),
+        ],
+    )
+    def test_inside_the_gateway_it_hands_off_and_returns(
+        self, monkeypatch, options, flags
+    ):
         host = _Host(kind=gr.UNMANAGED, pid=40)
         scheduled = []
         monkeypatch.setattr(gr, "inside_gateway", lambda h: True)
@@ -491,12 +506,10 @@ class TestRun:
             ),
         )
         lines = []
-        code = gr.run(host=host, say=_say(lines), service=True, handoff_settle=20)
+        code = gr.run(host=host, say=_say(lines), **options)
         assert code == 0
         assert host.calls == []
-        assert scheduled == [
-            (["--wait=900", "--install-service", "--settle=20"], os.getpid())
-        ]
+        assert scheduled == [(flags, os.getpid())]
         assert ("success", "Gateway restart scheduled (log: /log).") in lines
 
     def test_the_handed_off_copy_waits_for_its_caller_then_restarts(self, monkeypatch):

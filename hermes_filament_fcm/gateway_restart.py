@@ -957,13 +957,13 @@ def run(
     say = say or Say()
     host = host or RealHost()
     if after_pid is None and inside_gateway(host):
-        flags = [f"--wait={int(wait_s)}"]
+        flags = [f"--wait={wait_s}"]
         if service:
             flags.append("--install-service")
         if only_start:
-            flags.append("--ensure")
+            flags.extend(("--ensure", f"--grace={grace_s}"))
         if handoff_settle:
-            flags.append(f"--settle={int(handoff_settle)}")
+            flags.append(f"--settle={handoff_settle}")
         log = schedule(host.home, flags, after_pid=os.getpid())
         if log is None:
             say.warning(
