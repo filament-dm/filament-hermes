@@ -33,7 +33,7 @@ def _host(monkeypatch, served):
     monkeypatch.setitem(sys.modules, "hermes_cli.gateway", gateway)
 
 
-def _restart(monkeypatch, served):
+def _restart(monkeypatch, served, *, reload_profile=False):
     _host(monkeypatch, served)
     calls = []
     package = types.ModuleType("hermes_filament_fcm")
@@ -55,12 +55,16 @@ def _restart(monkeypatch, served):
             "_HANDOFF_SETTLE_S": 0,
         }
     )
-    ns["_restart_gateway"]()
+    ns["_restart_gateway"](reload_profile=reload_profile)
     return calls
 
 
 def test_a_served_profile_is_left_to_the_running_gateway(monkeypatch):
     assert _restart(monkeypatch, served=True) == ["said"]
+
+
+def test_a_repaired_served_profile_gets_reloaded(monkeypatch):
+    assert _restart(monkeypatch, served=True, reload_profile=True) == ["restarted"]
 
 
 def test_any_other_profile_gets_a_gateway(monkeypatch):

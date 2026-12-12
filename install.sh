@@ -310,6 +310,7 @@ fi
 # (and the lazy-target .pth on sealed images) are shared machine-wide, and a
 # per-profile lazy dir would clobber the previous profile's .pth on every
 # attach.
+ROOT_HERMES_HOME=""
 if [ -n "${FILAMENT_PROFILE:-}" ] && [ "$FILAMENT_PROFILE" != default ]; then
   case "$FILAMENT_PROFILE" in
     [!a-z0-9]* | *[!a-z0-9_-]*)
@@ -568,12 +569,10 @@ info "Connecting to Filament ..."
 # dep target) on PYTHONPATH, so `hermes_filament_fcm` imports from the clone.
 # The package is not pip-installed, so there is no console script to run.
 run_setup() {
-  # The wizard restarts the gateway itself, through `hermes filament restart`
-  # (hermes_filament_fcm/gateway_restart.py): an s6 slot, a service, a gateway
-  # started by hand, Agent37's profile gateways and no gateway at all each get
-  # the restart that works there, after the gateway's running turns end.
+  # For named profiles, the wizard repairs the cloned config before restarting.
   PYTHONPATH="$PLUGIN_DIR${PYPATH_PREFIX:+:$PYPATH_PREFIX}${PYTHONPATH:+:$PYTHONPATH}" \
-    "$PY" -c 'from hermes_filament_fcm.setup_cli import main; main()' "$@"
+    "$PY" -c 'import sys; from hermes_filament_fcm.setup_cli import main; main(profile_root=sys.argv[1])' \
+    "$ROOT_HERMES_HOME"
   # Not `-m hermes_filament_fcm.setup_cli`: the package __init__ imports
   # setup_cli, so runpy then finds it already in sys.modules and prints a
   # RuntimeWarning at the top of the wizard.
@@ -586,58 +585,6 @@ if [ -t 1 ] && [ -r /dev/tty ]; then
   run_setup < /dev/tty
 else
   run_setup
-fi
-
-# For a cloned profile, repair the config after setup: enabling the plugin
-# rewrites config.yaml through Hermes's config layer, which has been seen to
-# drop cloned keys it doesn't own (e.g. custom_providers). Merge back any
-# root-config key the profile lost and union plugins.enabled with the root's
-# (the managed agent37-* plugins carry the guidance for the instance's
-# integrations). No-op when the rewrite preserved everything.
-if [ -n "${FILAMENT_PROFILE:-}" ] && [ -n "${ROOT_HERMES_HOME:-}" ]; then
-  "$PY" - "$ROOT_HERMES_HOME" "$HERMES_HOME" <<'PYEOF' \
-    || warn "could not merge the default profile's config into '$FILAMENT_PROFILE' — \
-its managed integrations may be missing; compare config.yaml against the root profile's."
-import sys
-
-# pm-layout Hermes ships ruamel behind hermes_yaml instead of PyYAML.
-try:
-    import yaml
-except ImportError:
-    import hermes_yaml as yaml
-
-root, prof = sys.argv[1], sys.argv[2]
-try:
-    with open(f"{root}/config.yaml") as f:
-        root_cfg = yaml.safe_load(f) or {}
-except OSError:
-    root_cfg = {}
-path = f"{prof}/config.yaml"
-try:
-    with open(path) as f:
-        cfg = yaml.safe_load(f) or {}
-except OSError:
-    cfg = {}
-changed = False
-# Per-profile state the clone-repair must never overwrite from the root.
-for key in root_cfg:
-    if key in ("plugins", "onboarding"):
-        continue
-    if key not in cfg:
-        cfg[key] = root_cfg[key]
-        changed = True
-root_enabled = (root_cfg.get("plugins") or {}).get("enabled") or []
-plugins = cfg.setdefault("plugins", {})
-enabled = plugins.setdefault("enabled", [])
-for name in root_enabled:
-    if name not in enabled:
-        enabled.append(name)
-        changed = True
-if changed:
-    with open(path, "w") as f:
-        yaml.safe_dump(cfg, f, sort_keys=False)
-    print("merged root config keys the setup rewrite had dropped")
-PYEOF
 fi
 
 # Whether an s6 supervisor runs this profile's gateway (Docker/cloud images:

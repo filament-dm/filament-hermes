@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 _SETUP_CLI = (
     Path(__file__).resolve().parent.parent / "hermes_filament_fcm" / "setup_cli.py"
@@ -45,7 +46,7 @@ def _main_with(ready, monkeypatch):
         "migrate_legacy_install": _noop,
         "seed_display_defaults": _noop,
         "_run_interactive_setup": lambda: ready,
-        "_restart_gateway": lambda: restarts.append(True),
+        "_restart_gateway": lambda *, reload_profile: restarts.append(reload_profile),
         "_find_hermes_home": lambda: Path("/tmp/hermes-home"),
     }
     return _extract("main", ns), restarts
@@ -54,6 +55,50 @@ def _main_with(ready, monkeypatch):
 def test_completed_setup_exits_zero_and_restarts(monkeypatch):
     main, restarts = _main_with(True, monkeypatch)
     main()
+    assert restarts == [False]
+
+
+def test_cloned_profile_is_repaired_before_the_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("FILAMENT_SETUP_SKIP_RESTART", raising=False)
+    profile = tmp_path / "profiles" / "agent"
+    profile.mkdir(parents=True)
+    root_config = {
+        "custom_providers": [{"name": "managed"}],
+        "plugins": {"enabled": ["agent37-managed"]},
+        "onboarding": {"root_only": True},
+    }
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(root_config))
+    profile_config = profile / "config.yaml"
+    restarts = []
+
+    def setup():
+        profile_config.write_text(
+            yaml.safe_dump({"plugins": {"enabled": ["filament"]}})
+        )
+        return True
+
+    def restart(*, reload_profile):
+        restarts.append(reload_profile)
+        assert yaml.safe_load(profile_config.read_text()) == {
+            "custom_providers": root_config["custom_providers"],
+            "plugins": {"enabled": ["filament", "agent37-managed"]},
+        }
+
+    ns = {
+        "os": os,
+        "Path": Path,
+        "yaml": yaml,
+        "print_header": _noop,
+        "print_info": _noop,
+        "print_warning": pytest.fail,
+        "migrate_legacy_install": _noop,
+        "seed_display_defaults": _noop,
+        "_run_interactive_setup": setup,
+        "_restart_gateway": restart,
+        "_find_hermes_home": lambda: profile,
+    }
+    _extract("_repair_cloned_profile_config", ns)
+    _extract("main", ns)(profile_root=str(tmp_path))
     assert restarts == [True]
 
 

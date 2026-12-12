@@ -697,7 +697,41 @@ def login(
     return connect(token, url=resolved, restart=restart)
 
 
-def _restart_gateway() -> None:
+def _repair_cloned_profile_config(root: Path) -> bool:
+    """Restore root keys and managed plugins dropped by setup's config writes."""
+    path = _find_hermes_home() / "config.yaml"
+    try:
+        root_config = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
+    except OSError:
+        return False
+    try:
+        config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except OSError:
+        config = {}
+
+    root_config = root_config or {}
+    missing = {
+        key: value
+        for key, value in root_config.items()
+        if key not in config and key not in ("plugins", "onboarding")
+    }
+    root_enabled = (root_config.get("plugins") or {}).get("enabled") or []
+    enabled = config.setdefault("plugins", {}).setdefault("enabled", [])
+    merged = enabled[:]
+    for name in root_enabled:
+        if name not in merged:
+            merged.append(name)
+    if not missing and merged == enabled:
+        return False
+    config.update(missing)
+    config["plugins"]["enabled"] = merged
+    with path.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(config, f, sort_keys=False)
+    print_info("Merged root config keys and plugins into the cloned profile.")
+    return True
+
+
+def _restart_gateway(*, reload_profile: bool = False) -> None:
     """Make sure the gateway runs with the configuration just saved.
 
     ``hermes filament restart`` (``gateway_restart.run``) does the work,
@@ -713,7 +747,7 @@ def _restart_gateway() -> None:
     then restarts from outside the gateway's process tree: after this login
     exits, ``_HANDOFF_SETTLE_S`` more for the turn Hermes starts to report
     it, and then until every running turn has ended."""
-    if _served_by_multiplexer():
+    if not reload_profile and _served_by_multiplexer():
         print_success(
             "The running Hermes gateway serves this profile, so it starts the "
             "profile's Filament connection now, with no restart."
@@ -756,7 +790,7 @@ def _served_by_multiplexer() -> bool:
 _HANDOFF_SETTLE_S = 20
 
 
-def main() -> None:
+def main(*, profile_root: str = "") -> None:
     """Entry point for the filament-fcm-setup command."""
     print()
     print_header("filament-fcm-setup")
@@ -767,11 +801,18 @@ def main() -> None:
     ready = _run_interactive_setup()
     print()
 
-    # The hosted installer restarts the gateway itself (s6 bounce, or a
-    # direct detached spawn) — the wizard's restart would only add a
-    # redundant CLI round trip between them. It sets this to say so.
+    repaired = False
+    if profile_root and ready is not False:
+        try:
+            repaired = _repair_cloned_profile_config(Path(profile_root))
+        except Exception:
+            print_warning(
+                "Could not merge the default profile's config into this profile. "
+                "Compare its config.yaml against the root profile's."
+            )
+
     if ready and not os.environ.get("FILAMENT_SETUP_SKIP_RESTART"):
-        _restart_gateway()
+        _restart_gateway(reload_profile=repaired)
 
     print()
     if ready:
