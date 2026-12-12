@@ -667,9 +667,8 @@ done
 AGENT37_HOOK="${AGENT37_HOOKS_DIR:-$HOME/.agent37/hooks}/post-restart.sh"
 if [ "$SUPERVISED" = 0 ] && [ -n "${FILAMENT_PROFILE:-}" ] \
     && [ -d "$(dirname "$AGENT37_HOOK")" ] \
-    && ! grep -q "filament restart --ensure" "$AGENT37_HOOK" 2>/dev/null; then
-  # An older block ran `hermes gateway restart`, which with no gateway running
-  # runs one in the foreground and never returns: replace it.
+    && ! grep -Fq "nohup hermes gateway run" "$AGENT37_HOOK" 2>/dev/null; then
+  # Replace older versions of the managed block.
   if grep -q "filament-hermes profile gateways" "$AGENT37_HOOK" 2>/dev/null; then
     sed '/^# >>> filament-hermes profile gateways/,/^# <<< filament-hermes profile gateways/d' \
       "$AGENT37_HOOK" > "$AGENT37_HOOK.filament-tmp" \
@@ -681,16 +680,20 @@ if [ "$SUPERVISED" = 0 ] && [ -n "${FILAMENT_PROFILE:-}" ] \
 # >>> filament-hermes profile gateways (managed block; do not edit)
 # Start the gateway of every Hermes profile connected to Filament: their
 # background gateways die with the container, and the entrypoint only
-# supervises the default profile's. `hermes filament restart --ensure` starts
-# one only where none runs, and returns.
+# supervises the default profile's. Older plugins need a background start.
 command -v hermes >/dev/null 2>&1 \
   || PATH="/usr/local/bin:/usr/local/lib/hermes-agent/venv/bin:/usr/local/lib/hermes/hermes-agent/venv/bin:$PATH"
 for _fil_plugin_dir in "${HERMES_HOME:-$HOME/.hermes}"/profiles/*/plugins/filament; do
   [ -d "$_fil_plugin_dir" ] || continue
   _fil_home="$(dirname "$(dirname "$_fil_plugin_dir")")"
   mkdir -p "$_fil_home/logs"
-  HERMES_HOME="$_fil_home" hermes filament restart --ensure --grace=0 \
-    >> "$_fil_home/logs/filament-gateway.log" 2>&1 < /dev/null || true
+  if HERMES_HOME="$_fil_home" hermes filament restart --help >/dev/null 2>&1 < /dev/null; then
+    HERMES_HOME="$_fil_home" hermes filament restart --ensure --grace=0 \
+      >> "$_fil_home/logs/filament-gateway.log" 2>&1 < /dev/null || true
+  else
+    HERMES_HOME="$_fil_home" nohup hermes gateway run \
+      >> "$_fil_home/logs/filament-gateway.log" 2>&1 < /dev/null &
+  fi
 done
 # <<< filament-hermes profile gateways
 HOOKEOF
