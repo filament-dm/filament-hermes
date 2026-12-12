@@ -165,7 +165,6 @@ def _quiet_gateway_notices(config: Any) -> None:
         config.gateway_restart_notification = False
 
 
-@functools.cache  # once per gateway process, not per reconnect
 def _leave_restart_helper() -> None:
     """Make sure a restart this stop is part of ends with a gateway running.
 
@@ -190,6 +189,7 @@ def _leave_restart_helper() -> None:
         )
 
 
+@functools.cache  # once per gateway process, not per reconnect
 def _seed_display_defaults() -> None:
     """Apply setup's chat display defaults to an install that predates one.
 
