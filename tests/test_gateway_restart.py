@@ -22,8 +22,8 @@ _PATH = (
 )
 
 
-def _load():
-    spec = importlib.util.spec_from_file_location("gateway_restart_under_test", _PATH)
+def _load(name="gateway_restart_under_test"):
+    spec = importlib.util.spec_from_file_location(name, _PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -600,15 +600,15 @@ class TestLeaveRestartHelper:
     def _home(self, tmp_path):
         self.home = str(tmp_path)
 
-    def _leave(self, runner, env):
+    def _leave(self, runner, env, *, module=gr, schedule_result=Path("/log")):
         env = {**env, "HERMES_HOME": self.home}
         scheduled = []
-        log = gr.leave_restart_helper(
+        log = module.leave_restart_helper(
             runner,
             environ=env,
             pid=812,
             schedule_fn=lambda home, flags, after_pid: (
-                scheduled.append((home, flags, after_pid)) or Path("/log")
+                scheduled.append((home, flags, after_pid)) or schedule_result
             ),
         )
         return log, scheduled
@@ -648,14 +648,20 @@ class TestLeaveRestartHelper:
 
     def test_one_helper_per_gateway_however_many_adapters_stop(self):
         # A host gateway serving two profiles disconnects two adapters.
-        assert self._leave(_Runner(), {})[0] == Path("/log")
-        assert self._leave(_Runner(), {}) == (None, [])
+        runner = _Runner()
+        assert self._leave(runner, {})[0] == Path("/log")
+        other = _load("gateway_restart_second_profile")
+        assert self._leave(runner, {}, module=other) == (None, [])
 
-    def test_an_hour_old_claim_is_a_reused_pids(self, tmp_path):
-        assert gr.claim_helper(tmp_path, 812, now=1000.0)
-        os.utime(tmp_path / "logs" / ".filament-restart-helper-812", (1000.0, 1000.0))
-        assert not gr.claim_helper(tmp_path, 812, now=1100.0)
-        assert gr.claim_helper(tmp_path, 812, now=1000.0 + 3601)
+    def test_a_new_runner_can_schedule_with_the_same_pid(self):
+        assert self._leave(_Runner(), {})[0] == Path("/log")
+        assert self._leave(_Runner(), {})[0] == Path("/log")
+
+    def test_a_failed_schedule_can_be_retried(self):
+        runner = _Runner()
+        log, scheduled = self._leave(runner, {}, schedule_result=None)
+        assert log is None and len(scheduled) == 1
+        assert self._leave(runner, {})[0] == Path("/log")
 
     def test_a_plain_stop_does_not(self):
         assert self._leave(_Runner(requested=False), {}) == (None, [])

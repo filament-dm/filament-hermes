@@ -1061,39 +1061,17 @@ def leave_restart_helper(
     env = os.environ if environ is None else environ
     home = Path(env.get("HERMES_HOME") or Path.home() / ".hermes")
     schedule_fn = schedule_fn or schedule
-    # One helper per stopping gateway: a host gateway serving several
-    # profiles disconnects one Filament adapter per profile, each with its
-    # own copy of this module, so the claim is a file.
-    if not claim_helper(home, pid):
-        return None
-    # The drain before the exit can run long (agent.restart_after_turn_timeout,
-    # 30 min by default) when this is called early; give it that and more.
-    return schedule_fn(home, ["--ensure", "--after-timeout=2100"], after_pid=pid)
-
-
-def claim_helper(home: Path, pid: int, *, now: float | None = None) -> bool:
-    """True for the first caller per gateway PID (an hour-old claim is a
-    reused PID's and is taken over)."""
-    path = home / "logs" / f".filament-restart-helper-{pid}"
-    now = time.time() if now is None else now
-    with _HELPERS_LOCK:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            return True
-        except FileExistsError:
-            try:
-                if now - path.stat().st_mtime > 3600:
-                    os.utime(path, (now, now))
-                    return True
-            except OSError:
-                pass
-            return False
-        except OSError:
-            return True  # can't record it; a second helper is harmless
-
-
-_HELPERS_LOCK = threading.Lock()
+    # Each served profile has its own copy of this module. They share the
+    # gateway runner, whose lifetime also bounds the claim across PID reuse.
+    lock = vars(runner).setdefault("_filament_restart_helper_lock", threading.Lock())
+    with lock:
+        if getattr(runner, "_filament_restart_helper_started", False):
+            return None
+        # The drain can take 30 minutes by default. Give it longer to exit.
+        log = schedule_fn(home, ["--ensure", "--after-timeout=2100"], after_pid=pid)
+        if log is not None:
+            runner._filament_restart_helper_started = True
+        return log
 
 
 def add_restart_arguments(parser: argparse.ArgumentParser) -> None:
