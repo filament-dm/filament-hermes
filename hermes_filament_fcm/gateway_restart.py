@@ -560,7 +560,8 @@ def systemd_owns(pid: int) -> bool:
 def wait_for_idle(host, deadline: float, say: Say) -> bool:
     """Wait until the gateway runs no turn (twice in a row, a poll apart: a
     turn that just ended is often followed by another, such as the model
-    reporting a finished background command). False at *deadline*."""
+    reporting a finished background command). Use the current count at
+    *deadline*."""
     announced = None
     quiet = 0
     while True:
@@ -579,14 +580,17 @@ def wait_for_idle(host, deadline: float, say: Say) -> bool:
                     "restarting..."
                 )
                 announced = count
-        if host.now() >= deadline:
+        remaining = deadline - host.now()
+        if remaining <= 0:
+            if count == 0:
+                return True
             say.warning(
                 f"{count} session(s) were still running, so the gateway was not "
                 "restarted: a restart would have cut them off. Run "
                 "`hermes filament restart` again once they finish."
             )
             return False
-        host.sleep(IDLE_POLL_S)
+        host.sleep(min(IDLE_POLL_S, remaining))
 
 
 def install_service(host) -> str:

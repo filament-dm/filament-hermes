@@ -309,6 +309,22 @@ class TestRestart:
         assert lines[-1][0] == "warning"
         assert "not restarted" in lines[-1][1]
 
+    @pytest.mark.parametrize(("sessions", "wait_s"), [((0,), 0), ((1, 0), 1)])
+    def test_idle_at_the_deadline_allows_restart(self, sessions, wait_s):
+        host = _Host(kind=gr.SERVICE, sessions=sessions)
+        outcome, lines = _restart(host, wait_s=wait_s)
+        assert outcome == "running"
+        assert host.calls == ["gateway restart"]
+        assert host.clock == wait_s
+        assert all(level != "warning" for level, _ in lines)
+
+    def test_zero_wait_refuses_a_busy_gateway(self):
+        host = _Host(kind=gr.SERVICE, sessions=(1,))
+        outcome, _ = _restart(host, wait_s=0)
+        assert outcome == "busy"
+        assert host.calls == []
+        assert host.clock == 0
+
     def test_no_gateway_with_a_service_manager_gets_a_service(self):
         host = _Host(kind=gr.NONE, pid=None)
         outcome, lines = _restart(host, service=True)
