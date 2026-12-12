@@ -352,12 +352,12 @@ def request_gateway_restart() -> bool:
 
     What brings the gateway back is decided by
     ``gateway_restart.proven_supervisor``, not guessed from the environment:
-    with a supervisor the gateway exits for it (exit 75); without one it just
-    exits, and as it stops the adapter leaves ``hermes filament restart
-    --ensure`` behind to start the new one (``leave_restart_helper``). The
-    old guess took any ``INVOCATION_ID`` or container for a supervisor, so a
-    gateway started by hand from a shell under systemd, or one of Agent37's
-    profile gateways, exited and nothing started it again.
+    with a supervisor the gateway exits for it (exit 75); without one, on
+    POSIX the adapter leaves ``hermes filament restart --ensure`` behind
+    (``leave_restart_helper``), and on other platforms the runner leaves
+    its own detached helper. The old guess took any ``INVOCATION_ID`` or
+    container for a supervisor, so gateways started by hand under systemd
+    or running as Agent37 profile gateways could exit without relaunching.
 
     Imported lazily and defensively: ``_gateway_runner_ref`` is a Hermes
     internal, so if it moves we degrade to "tell the principal to update by
@@ -379,13 +379,16 @@ def request_gateway_restart() -> bool:
         return False
 
     supervisor = proven_supervisor()
+    detached = supervisor is None and os.name != "posix"
     logger.info(
         "filament-fcm: restarting for the upgrade; supervisor: %s",
         supervisor or "none (a helper starts the new gateway)",
     )
     try:
         return bool(
-            runner.request_restart(detached=False, via_service=supervisor is not None)
+            runner.request_restart(
+                detached=detached, via_service=supervisor is not None
+            )
         )
     except Exception:
         logger.warning("filament-fcm: gateway restart request failed", exc_info=True)

@@ -551,7 +551,7 @@ class TestRestartRequest:
     shell under systemd, or one of Agent37's profile gateways, exited for a
     supervisor that did not exist and stayed down."""
 
-    def _request(self, monkeypatch, supervisor):
+    def _request(self, monkeypatch, supervisor, *, os_name="posix"):
         requested = []
 
         class Runner:
@@ -565,6 +565,7 @@ class TestRestartRequest:
         monkeypatch.setitem(sys.modules, "gateway", types.ModuleType("gateway"))
         monkeypatch.setitem(sys.modules, "gateway.run", fake_run)
         monkeypatch.setattr(self_update, "proven_supervisor", lambda: supervisor)
+        monkeypatch.setattr(self_update, "os", types.SimpleNamespace(name=os_name))
         assert self_update.request_gateway_restart() is True
         return requested
 
@@ -574,6 +575,9 @@ class TestRestartRequest:
     def test_without_one_it_just_exits_and_the_helper_starts_it(self, monkeypatch):
         # The adapter leaves `hermes filament restart --ensure` as it stops.
         assert self._request(monkeypatch, None) == [(False, False)]
+
+    def test_on_windows_the_runner_leaves_its_own_helper(self, monkeypatch):
+        assert self._request(monkeypatch, None, os_name="nt") == [(True, False)]
 
     def test_the_old_environment_guess_is_gone(self):
         assert not hasattr(self_update, "_under_service_manager")
