@@ -713,6 +713,12 @@ def _restart_gateway() -> None:
     then restarts from outside the gateway's process tree: after this login
     exits, ``_HANDOFF_SETTLE_S`` more for the turn Hermes starts to report
     it, and then until every running turn has ended."""
+    if _served_by_multiplexer():
+        print_success(
+            "The running Hermes gateway serves this profile, so it starts the "
+            "profile's Filament connection now, with no restart."
+        )
+        return
     from .gateway_restart import RealHost, Say, run  # noqa: PLC0415
 
     run(
@@ -726,6 +732,22 @@ def _restart_gateway() -> None:
         say=Say(info=print_info, success=print_success, warning=print_warning),
         host=RealHost(_find_hermes_home()),
     )
+
+
+def _served_by_multiplexer() -> bool:
+    """Whether a running multiplexed gateway serves this named profile. It
+    starts the profile's adapters again when the profile's .env changes, so a
+    restart would only interrupt every other profile it serves."""
+    try:
+        from hermes_cli.gateway import (  # noqa: PLC0415
+            named_profile_served_by_running_multiplexer,
+        )
+    except ImportError:
+        return False
+    try:
+        return bool(named_profile_served_by_running_multiplexer())
+    except Exception:
+        return False
 
 
 # Hermes tells the model the background sign-in finished, which starts one

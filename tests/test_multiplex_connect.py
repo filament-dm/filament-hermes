@@ -36,16 +36,23 @@ def _host(monkeypatch, served):
 def _restart(monkeypatch, served):
     _host(monkeypatch, served)
     calls = []
+    package = types.ModuleType("hermes_filament_fcm")
+    package.__path__ = []
+    restart = types.ModuleType("hermes_filament_fcm.gateway_restart")
+    restart.RealHost = lambda home: None
+    restart.Say = lambda **kw: None
+    restart.run = lambda **kw: calls.append("restarted")
+    monkeypatch.setitem(sys.modules, "hermes_filament_fcm", package)
+    monkeypatch.setitem(sys.modules, "hermes_filament_fcm.gateway_restart", restart)
     ns = _load(
         {
+            "__name__": "hermes_filament_fcm.setup_cli",
+            "__package__": "hermes_filament_fcm",
             "print_success": lambda text: calls.append("said"),
-            "_running_gateway_pid": lambda: None,
-            "_ancestor_pids": set,
-            "_schedule_gateway_handoff": lambda: False,
-            "_ensure_gateway": lambda **kw: calls.append("ensured"),
-            "_hermes_argv": list,
-            "_gateway_auto_started": lambda pid: False,
-            "subprocess": types.SimpleNamespace(run=None, Popen=None),
+            "print_info": print,
+            "print_warning": print,
+            "_find_hermes_home": Path,
+            "_HANDOFF_SETTLE_S": 0,
         }
     )
     ns["_restart_gateway"]()
@@ -57,7 +64,7 @@ def test_a_served_profile_is_left_to_the_running_gateway(monkeypatch):
 
 
 def test_any_other_profile_gets_a_gateway(monkeypatch):
-    assert _restart(monkeypatch, served=False) == ["ensured"]
+    assert _restart(monkeypatch, served=False) == ["restarted"]
 
 
 def test_a_hermes_without_multiplexing_is_never_served(monkeypatch):
