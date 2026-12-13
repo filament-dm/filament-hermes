@@ -362,6 +362,37 @@ def test_server_described_items_skip_the_room_lookup():
 # ── a draining gateway ──────────────────────────────────────────────
 
 
+def test_disconnect_rechecks_restart_intent_after_an_ordinary_stop(monkeypatch):
+    runner = types.SimpleNamespace(_restart_requested=False)
+    gateway_run = types.ModuleType("gateway.run")
+    gateway_run._gateway_runner_ref = lambda: runner
+    monkeypatch.setitem(sys.modules, "gateway.run", gateway_run)
+    scheduled = []
+
+    def leave_helper(runner):
+        if runner._restart_requested:
+            scheduled.append(runner)
+
+    monkeypatch.setattr(adapter, "leave_restart_helper", leave_helper)
+    stub = types.SimpleNamespace(
+        _mark_disconnected=lambda: None,
+        _fcm_client=None,
+        _poll_task=None,
+        _heartbeat_task=None,
+        _update_check_task=None,
+        _filament_api=None,
+        _gateway_instance_id="gw",
+    )
+    disconnect = adapter.FCMFilamentAdapter.disconnect
+
+    asyncio.run(disconnect(stub))
+    assert scheduled == []
+
+    runner._restart_requested = True
+    asyncio.run(disconnect(stub))
+    assert scheduled == [runner]
+
+
 def test_admitting_follows_the_gateway_drain():
     a = _make()
     assert a._gateway_admitting() is True, "no runner: an older Hermes"

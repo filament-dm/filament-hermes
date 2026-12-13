@@ -112,3 +112,66 @@ def test_dep_read_block_yields_every_declared_dependency():
         env={"PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin"},
     )
     assert out.stdout.splitlines() == _declared_dependencies()
+
+
+def test_post_restart_hook_starts_profiles_with_old_and_new_plugins(tmp_path):
+    home = tmp_path / ".hermes"
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "post-restart.sh"
+    hook.write_text(
+        "echo custom hook\n"
+        "# >>> filament-hermes profile gateways\n"
+        "hermes filament restart --ensure --grace=0\n"
+        "# <<< filament-hermes profile gateways\n"
+    )
+    for profile in ("older", "updated"):
+        (home / "profiles" / profile / "plugins" / "filament").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    hermes = bin_dir / "hermes"
+    hermes.write_text(
+        "#!/bin/sh\n"
+        'case "${HERMES_HOME##*/}:$*" in\n'
+        '  "updated:filament restart --help") exit 0 ;;\n'
+        '  "updated:filament restart --ensure --grace=0"|"older:gateway run")\n'
+        '    echo "$*" ;;\n'
+        "  *) exit 2 ;;\n"
+        "esac\n"
+    )
+    hermes.chmod(0o755)
+
+    script = INSTALL_SH.read_text()
+    start = script.index('AGENT37_HOOK="')
+    end = script.index("# --- Where to look next", start)
+    install_hook = script[start:end]
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "HERMES_HOME": str(home),
+        "AGENT37_HOOKS_DIR": str(hooks),
+        "SUPERVISED": "0",
+        "FILAMENT_PROFILE": "updated",
+    }
+    for _ in range(2):
+        subprocess.run(
+            ["/bin/bash", "-ec", "info() { :; }\n" + install_hook],
+            check=True,
+            env=env,
+            timeout=5,
+        )
+    assert hook.read_text().count("# >>> filament-hermes profile gateways") == 1
+    result = subprocess.run(
+        ["/bin/bash", "-ec", '. "$1"\nwait', "bash", str(hook)],
+        check=True,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.stdout == "custom hook\n"
+    for profile, command in (
+        ("older", "gateway run"),
+        ("updated", "filament restart --ensure --grace=0"),
+    ):
+        log = home / "profiles" / profile / "logs" / "filament-gateway.log"
+        assert log.read_text().splitlines() == [command]

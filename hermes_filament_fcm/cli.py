@@ -3,6 +3,7 @@
 hermes plugins install filament-dm/filament-hermes --enable --force
 hermes filament connect fmcp_YOURTOKEN
 hermes filament login
+hermes filament restart
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ logger = logging.getLogger("gateway.filament_fcm")
 
 def _setup(parser: Any) -> None:
     """Build the argparse tree. Called by Hermes with our subparser."""
+    from .gateway_restart import add_restart_arguments  # noqa: PLC0415
+
     sub = parser.add_subparsers(dest="filament_command", metavar="<command>")
 
     connect = sub.add_parser(
@@ -87,8 +90,20 @@ def _setup(parser: Any) -> None:
         action="store_true",
         help="save the configuration but leave the gateway alone",
     )
-    # Internal: the second half of a login run from inside the gateway it
-    # has to restart (setup_cli._restart_gateway). Not for owners.
+    restart = sub.add_parser(
+        "restart",
+        help="Restart the Hermes gateway the way this host restarts it",
+        description=(
+            "Restart this profile's gateway: through its s6 slot or service "
+            "when it has one, otherwise by stopping it and starting a new one; "
+            "start one when none is running. Waits for running turns to end "
+            "first and never interrupts one. Run inside the gateway (from an "
+            "agent's terminal), it restarts from outside it once the turn ends."
+        ),
+    )
+    add_restart_arguments(restart)
+    # Internal, from plugin versions before `restart`: a login started inside
+    # the gateway ran this to restart it from outside.
     handoff = sub.add_parser("gateway-handoff")
     handoff.add_argument("--after-pid", type=int, default=None)
 
@@ -105,12 +120,19 @@ def _handler(args: Any) -> int:
             open_browser=not args.no_open,
             restart=not args.no_restart,
         )
-    if command == "gateway-handoff":
-        from .setup_cli import gateway_handoff  # noqa: PLC0415
+    if command == "restart":
+        from .gateway_restart import run_from_args  # noqa: PLC0415
 
-        return gateway_handoff(args.after_pid)
+        return run_from_args(args)
+    if command == "gateway-handoff":
+        from .gateway_restart import run  # noqa: PLC0415
+
+        return run(after_pid=args.after_pid, settle=20, service=True)
     if command != "connect":
-        print("usage: hermes filament connect <token> | hermes filament login")
+        print(
+            "usage: hermes filament connect <token> | hermes filament login | "
+            "hermes filament restart"
+        )
         return 2
 
     from .setup_cli import connect  # noqa: PLC0415 — keep CLI import off the load path
