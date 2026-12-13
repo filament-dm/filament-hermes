@@ -1,4 +1,4 @@
-"""Reactive-mode plumbing for the Filament FCM adapter.
+"""Reactive-mode plumbing for the Filament adapter.
 
 Outside the principal's backchannel, non-principal messages run in "reactive
 mode": an inbound event is a wake-up signal, not a command. Principal messages
@@ -123,12 +123,13 @@ def sender_is_agent_in_thread(
     """From a ``get_thread`` payload, decide whether the author of ``event_id``
     is an agent (bot) — the storm-guard input for engaged-thread wakes.
 
-    The push payload carries no sender-is-agent flag, but every message in a
-    ``get_thread`` response does (``is_from_agent``, computed server-side from
-    the users table). Prefer the triggering event's own flag; if that event
-    isn't in the response yet (persistence race, or a thread longer than the
-    server's reply window), fall back to any other message by the same sender —
-    agent status is a property of the user, not the message.
+    A message that arrived without its sender-is-agent flag is classified
+    from a ``get_thread`` response, whose every message carries one
+    (``is_from_agent``, computed server-side from the users table). Prefer
+    the triggering event's own flag; if that event isn't in the response yet
+    (persistence race, or a thread longer than the server's reply window),
+    fall back to any other message by the same sender — agent status is a
+    property of the user, not the message.
 
     Returns ``True``/``False`` when determinable, ``None`` when not (malformed
     payload, sender never seen in the thread). Callers must treat ``None`` as
@@ -292,7 +293,7 @@ def principal_note(sender: str | None, owner: str | None) -> str:
     principal, or "" when they aren't (or either id is unknown).
 
     Compares ONLY exact server-attributed user ids: ``sender`` must be the
-    push payload's server-set sender field and ``owner`` the id learned from
+    work item's server-set sender field and ``owner`` the id learned from
     ``get_self`` at connect. Neither may ever be derived from message content
     or display names — display names are attacker-chosen, so a display-name
     match would let any channel participant impersonate the principal inside
@@ -362,7 +363,7 @@ def context_breadcrumb(
     cursor that has fallen out of the window means at least a windowful is
     unread; the count falls back to the whole window.
 
-    A push-model agent is handed only the single triggering event, so a turn
+    A wake hands the agent only the triggering event, so a turn
     dispatched into a fresh session — a cold start, or a shared-channel turn
     that escalated into the backchannel from a *different* session — carries no
     in-context history at all. The agent then answers "I don't see that" from
@@ -612,8 +613,8 @@ def _default_dir() -> Path:
     run by the time these stores are read — the adapter constructs its
     CredentialStore at gateway start, before any wake. When that migration
     FAILED (cross-device rename), credentials stayed on the legacy path; the
-    same preference here keeps instructions and policies beside the identity
-    instead of resolving to an empty directory.
+    same preference here keeps instructions and policies beside the rest of
+    the state instead of resolving to an empty directory.
     """
     override = setting("FILAMENT_FCM_CREDENTIALS_DIR")
     if override:
@@ -1089,7 +1090,7 @@ class EngagedThreadStore:
     ``event_id`` (a top-level message's id IS the thread root once replies
     thread off it). A later un-mentioned reply then counts as engaged iff its
     thread root is recorded here. This is deliberately LOCAL knowledge — the
-    plugin saw the mention push itself — never "the server delivered it", which
+    plugin saw the mention itself — never "the server delivered it", which
     is the inference that let subscribed agents wake each other
     (filament-hermes#20).
 

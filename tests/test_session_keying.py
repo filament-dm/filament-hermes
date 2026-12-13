@@ -30,11 +30,6 @@ _PKG_DIR = Path(__file__).resolve().parent.parent / "hermes_filament_fcm"
 
 
 def _install_stubs() -> None:
-    fb = types.ModuleType("firebase_messaging")
-    fb.FcmPushClient = type("FcmPushClient", (), {})
-    fb.FcmRegisterConfig = type("FcmRegisterConfig", (), {})
-    sys.modules["firebase_messaging"] = fb
-
     agent_pkg = types.ModuleType("agent")
     async_utils = types.ModuleType("agent.async_utils")
     async_utils.safe_schedule_threadsafe = lambda coro, loop, log_message="": None
@@ -75,7 +70,7 @@ def _load_modules():
     sys.modules["hermes_filament_fcm"] = pkg
     for name in (
         "credentials",
-        "fcm_client",
+        "poll_transport",
         "filament_api",
         "reactive",
         "turn_context",
@@ -98,7 +93,7 @@ reactive, turn_context, adapter = _load_modules()
 
 
 def _make(tmp: Path, *, extra: dict, pinned_by_operator: bool):
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a.config = SimpleNamespace(extra=extra)
     a._feature_flags = reactive.FeatureFlagStore(tmp / "feature_flags.json")
     a._session_grouping_pinned = pinned_by_operator
@@ -183,7 +178,7 @@ def test_scaffolded_default_true_is_not_a_pin():
 def test_partially_constructed_adapter_is_a_noop():
     # Instances built via __new__ without __init__ (other test files do
     # this) must never mutate config.
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a._apply_session_keying()  # must not raise
 
 
@@ -242,7 +237,7 @@ def test_breadcrumb_consults_cursor_only_under_shared_sessions():
 
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+        a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
         a._filament_api = _API()
         a._feature_flags = reactive.FeatureFlagStore(tmp / "flags.json")
         a._channel_cursors = reactive.ChannelCursorStore(tmp / "cursors.json")
@@ -356,7 +351,7 @@ def test_thread_turn_does_not_read_the_channel_cursor():
 
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+        a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
         a._filament_api = _API()
         a._feature_flags = reactive.FeatureFlagStore(tmp / "flags.json")
         a._channel_cursors = reactive.ChannelCursorStore(tmp / "cursors.json")

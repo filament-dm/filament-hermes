@@ -1,20 +1,19 @@
-"""FCM credential persistence.
+"""The plugin's per-profile state directory.
 
-Saves and loads Firebase Cloud Messaging registration credentials so the
-plugin doesn't re-register with Google on every startup, and the
-persistent ids of already-received pushes so Google MCS doesn't
-redeliver them after a gateway restart.
+Holds what the plugin keeps between gateway runs: which Filament agent this
+profile connected as (``connection.json``, read by the Filament desktop app),
+the poll cursor a draining gateway leaves for the next one, the update and
+upgrade markers, the look-around record and the installation id.
 
-Credentials are stored at $HERMES_HOME/filament-fcm/fcm_credentials.json
-and received ids at $HERMES_HOME/filament-fcm/received_persistent_ids.json
-(or the directory specified by FILAMENT_FCM_CREDENTIALS_DIR). Keying the
-default off HERMES_HOME rather than $HOME matters for Hermes profiles: each
-profile is its own HERMES_HOME, and each profile connected to Filament is a
-distinct agent that needs its own FCM registration — two profiles sharing
-one registration would each receive the other's pushes. Earlier versions
-used ~/.hermes/filament-fcm unconditionally; default_state_dir() migrates
-that directory forward for the root profile so an upgraded agent keeps its
-FCM identity, standing instructions, and dedup state.
+The directory is $HERMES_HOME/filament-fcm (or the one FILAMENT_FCM_CREDENTIALS_DIR
+names; both names predate the poll transport and are kept so installs find
+their state). Keying the default off HERMES_HOME rather than $HOME matters for
+Hermes profiles: each profile is its own HERMES_HOME, and each profile
+connected to Filament is a distinct agent with its own state. Earlier versions
+used ~/.hermes/filament-fcm unconditionally; default_state_dir() migrates that
+directory forward for the root profile so an upgraded agent keeps its
+standing instructions and other state. Files earlier versions wrote there and
+nothing reads any more are left alone.
 
 Note: The MCP token is NOT persisted here — it is provided by the user
 via the FILAMENT_MCP_TOKEN environment variable and can be rotated
@@ -40,11 +39,6 @@ CONNECTION_FILE = "connection.json"
 
 _STATE_DIR_NAME = "filament-fcm"
 
-# Cap on how many received persistent ids we keep. MCS only redelivers
-# recent unacked messages, so a bounded tail is plenty; this just keeps
-# the file (and the login payload built from it) from growing forever.
-MAX_RECEIVED_PERSISTENT_IDS = 1000
-
 
 def default_state_dir() -> Path:
     """Resolve (and, once, migrate) the plugin's state directory.
@@ -57,11 +51,11 @@ def default_state_dir() -> Path:
 
     Migration: earlier versions always used ``~/.hermes/filament-fcm``. When
     the resolved directory doesn't exist yet but that legacy one does, it is
-    renamed into place so the agent keeps its FCM identity across the upgrade —
+    renamed into place so the agent keeps its state across the upgrade —
     but only for the *root* profile. A named profile (a HERMES_HOME under
-    ``profiles/``) is a different agent: it must register fresh, never adopt
-    the root profile's identity. If the rename fails (permissions, cross-
-    device), stay on the legacy path rather than orphan a working identity.
+    ``profiles/``) is a different agent: it must start fresh, never adopt
+    the root profile's state. If the rename fails (permissions, cross-
+    device), stay on the legacy path rather than orphan working state.
 
     ``reactive._default_dir`` mirrors the resolution rules, including the
     prefer-legacy-when-unmigrated fallback (but not the migration itself,
@@ -105,7 +99,7 @@ def default_state_dir() -> Path:
 
 
 class CredentialStore:
-    """Manages persisted FCM credentials for the filament-fcm plugin."""
+    """Reads and writes the files in the plugin's state directory."""
 
     def __init__(self, base_dir: str | None = None) -> None:
         self._dir = Path(base_dir) if base_dir else default_state_dir()
@@ -154,14 +148,6 @@ class CredentialStore:
                 "refused": refused,
             },
         )
-
-    def load_fcm_credentials(self) -> dict[str, Any] | None:
-        """Load saved FCM registration credentials."""
-        return self._read_json("fcm_credentials.json")
-
-    def save_fcm_credentials(self, creds: dict[str, Any]) -> None:
-        """Persist FCM registration credentials."""
-        self._write_json("fcm_credentials.json", creds)
 
     def load_update_notice(self) -> dict[str, Any] | None:
         """Load the update-reminder state (last version the principal was
@@ -268,72 +254,3 @@ class CredentialStore:
         installation_id = f"inst_{token_hex(5)}"
         self._write_json("installation.json", {"installation_id": installation_id})
         return installation_id
-
-    def load_received_persistent_ids(self) -> list[str]:
-        """Load the persistent ids of pushes we've already received."""
-        data = self._read_json("received_persistent_ids.json")
-        if not isinstance(data, dict):
-            return []
-        ids = data.get("ids")
-        if not isinstance(ids, list):
-            return []
-        return [i for i in ids if isinstance(i, str)]
-
-    def save_received_persistent_ids(self, ids: list[str]) -> None:
-        """Persist the received-push persistent ids (bounded tail)."""
-        self._write_json(
-            "received_persistent_ids.json",
-            {"ids": ids[-MAX_RECEIVED_PERSISTENT_IDS:]},
-        )
-
-
-class ReceivedPersistentIds:
-    """Tracks which FCM pushes have already been received, across restarts.
-
-    Google MCS redelivers any push it hasn't seen acknowledged. If the
-    gateway exits before the ack flushes (e.g. a ``/restart`` command kills
-    the process mid-handling), the same push arrives again on the next
-    connect — and a redelivered ``/restart`` restarts the gateway in an
-    infinite loop. Two defenses, both fed from this store:
-
-    - ``ids`` is passed to ``FcmPushClient(received_persistent_ids=...)``
-      so the MCS login tells Google not to redeliver them.
-    - ``record()`` gates dispatch, dropping any redelivery that slips
-      through anyway (the library does no callback-level dedup).
-
-    ``record()`` persists *before* the message is dispatched, so the id is
-    durable even when handling the message kills the process.
-    """
-
-    def __init__(
-        self, store: CredentialStore, max_ids: int = MAX_RECEIVED_PERSISTENT_IDS
-    ) -> None:
-        self._store = store
-        self._max = max_ids
-        self._ids = store.load_received_persistent_ids()[-max_ids:]
-        self._seen = set(self._ids)
-
-    @property
-    def ids(self) -> list[str]:
-        """The received ids, oldest first."""
-        return list(self._ids)
-
-    def record(self, persistent_id: str | None) -> bool:
-        """Record *persistent_id*; return True if it's new (safe to dispatch).
-
-        Returns False for an already-seen id (a redelivery — skip it).
-        Ids that are empty/None can't be deduped and are treated as new
-        without being recorded.
-        """
-        if not persistent_id:
-            return True
-        if persistent_id in self._seen:
-            return False
-        self._ids.append(persistent_id)
-        self._seen.add(persistent_id)
-        if len(self._ids) > self._max:
-            dropped = self._ids[: -self._max]
-            self._ids = self._ids[-self._max :]
-            self._seen.difference_update(dropped)
-        self._store.save_received_persistent_ids(self._ids)
-        return True

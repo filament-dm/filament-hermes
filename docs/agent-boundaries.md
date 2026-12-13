@@ -172,20 +172,22 @@ so Filament shows a single presence.
 - **Enforcement:** Hard. The data-plane process literally has no handler for Ring-1 tools
   and no backchannel logic; an injection there cannot reach them.
 - **Identity:** Single *presence* (shared mxid), two *minds* (separate contexts/memory).
-- **Cost:** Two processes, two FCM registrations, routing logic. **Risk:** low for the
+- **Cost:** Two processes, two poll loops, routing logic. **Risk:** low for the
   capability boundary; the residual risk is operational (double-handling, config drift).
 
 **On Filament — concrete mechanics:**
 - **Identity:** mint two MCP tokens for the *same* `agent_user_id` (the token-exchange
   endpoint takes it as a parameter), or share one token. Both `get_self` → same mxid,
   owner, and `cc_room_id`.
-- **Push:** Filament allows many pushers per user (hence `list_push_tokens` is plural), so
-  the server fans every push out to both processes. **Each process must use a distinct
-  state directory** (default `$HERMES_HOME/filament-fcm/`, override with
-  `FILAMENT_FCM_CREDENTIALS_DIR` — see `credentials.default_state_dir`) or they clobber
-  each other's FCM registration. Two gateways on one host also need separate
+- **Delivery:** `poll_work` hands each work item to whichever poll is waiting, and a
+  poll's cursor finishes what it was handed, so two processes polling as one agent would
+  each see an arbitrary half of the work. Twins need the server to fan work out per
+  process (or one poller that forwards), which it does not do today. **Each process must
+  also use a distinct state directory** (default `$HERMES_HOME/filament-fcm/`, override
+  with `FILAMENT_FCM_CREDENTIALS_DIR` — see `credentials.default_state_dir`) or they
+  clobber each other's saved poll cursor. Two gateways on one host also need separate
   `HERMES_HOME`, which now gives them distinct state directories for free.
-- **Routing = work-claiming, not auth.** Both see every push, so each claims a *disjoint*
+- **Routing = work-claiming, not auth.** Once both see every item, each claims a *disjoint*
   slice by a deterministic zone rule (control process: the principal everywhere plus the
   backchannel; data process: every other sender/location pair). The existing `_seen_events`
   dedup is per-process and won't
@@ -248,7 +250,7 @@ today (see §7); they're the net-new surface.
 - *Ring-0 classification* of self-modifying tools; principal-only, always audited.
 
 **Identity unification (Twins):**
-- *Shared `agent_user_id`*, *dual FCM pushers*, *deterministic zone router*, and a
+- *Shared `agent_user_id`*, *per-process work fan-out*, *deterministic zone router*, and a
   *one-way memory bridge* (data plane may write notable events to a channel the control
   plane reads — never the reverse, so untrusted content never flows unsolicited into the
   trusted context).
@@ -285,7 +287,7 @@ So both Warden and Twins are things we *build on top of* Hermes, not toggles it 
 
 | Concept | **Hermes** | **OpenClaw** | **DIY (Claude Agent SDK / Claude Code harness)** |
 |---|---|---|---|
-| Front door | platform adapters + FCM/WS push | messaging channels (WhatsApp/Telegram) | your transport; tool-call loop |
+| Front door | platform adapters + long poll / WS push | messaging channels (WhatsApp/Telegram) | your transport; tool-call loop |
 | Default tenancy | single-principal, flat trust | single-owner personal assistant | whatever you build (often single-user) |
 | Authorization | env allowlists + pairing | owner binding on the messaging account | your own check before the loop |
 | Capability scoping | per-adapter tool registration | "skills" enabled per install | `allowedTools` / `disallowedTools`, MCP server selection |

@@ -8,14 +8,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# On sys.path before anything imports the package, which needs
-# firebase_messaging. Rebuild it with scripts/vendor-deps.sh.
+# On sys.path before anything imports the package, which uses what it holds
+# (structlog). Rebuild it with scripts/vendor-deps.sh.
 #
 # Prepended, so the vendored copy wins. Nothing else in the process imports
 # these names — Hermes declares none of them — so there is nobody to shadow,
 # and losing to a stale copy left in site-packages by an older install is a
-# failure we have already hit: the agent connects, looks healthy, and never
-# receives a push.
+# failure we have already hit.
 #
 # Whether a package is vendored is decided by whether it is in this tree, not by
 # where the tree sits on the path. If Hermes ever ships one of these, drop it

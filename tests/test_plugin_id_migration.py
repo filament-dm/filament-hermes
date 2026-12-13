@@ -112,7 +112,7 @@ def test_install_sh_leaves_the_legacy_tree_to_setup():
 
 def test_state_directory_is_not_renamed():
     """The runtime state path is hardcoded, not derived from either name. That
-    is what lets the rename leave FCM credentials, standing instructions and the
+    is what lets the rename leave the connection record, standing instructions and the
     wake policy in place — so it must keep saying filament-fcm."""
     pkg = _ROOT / "hermes_filament_fcm"
     for rel in ("credentials.py", "reactive.py"):
@@ -253,11 +253,11 @@ def test_state_directory_survives(hermes_home):
     tree, so retiring the tree must not take the agent's credentials with it."""
     state = hermes_home / ".hermes" / LEGACY_PLUGIN_ID
     state.mkdir(parents=True)
-    (state / "fcm_credentials.json").write_text("{}")
+    (state / "connection.json").write_text("{}")
     (state / "instructions.md").write_text("standing instructions")
     _make_legacy_install(hermes_home)
     retire_legacy_plugin_dir()
-    assert (state / "fcm_credentials.json").exists()
+    assert (state / "connection.json").exists()
     assert (state / "instructions.md").exists()
 
 

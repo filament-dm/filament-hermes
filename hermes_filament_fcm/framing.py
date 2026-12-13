@@ -17,7 +17,7 @@ Untrusted metadata is sanitized; event bodies are not.
 
 Trusted claims come from server-attributed ids only.
     The sender note and the principal line are decided by comparing ids the
-    server supplied, being get_self's owner id and the push payload's sender
+    server supplied, being get_self's owner id and the work item's sender
     id. Display names are never used, because a sender can set their own to
     impersonate the principal.
 
@@ -30,11 +30,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Shown when a push carried no text content and the media lookup could not
-# confirm an attachment either, so the agent at least learns something arrived.
+# Shown when a message carried no text and the media lookup could not confirm
+# an attachment either, so the agent at least learns something arrived.
 NON_TEXT_NOTICE = (
     "[non-text message — it may contain an attachment or other "
-    "rich content the push notification did not include; use "
+    "rich content its text does not show; use "
     "get_thread on this message id for details]"
 )
 
@@ -75,7 +75,7 @@ def sanitize_meta(value: str, limit: int = 80) -> str:
     """
     if not value:
         return ""
-    # Coerced, not assumed: every field here comes from the push payload, so a
+    # Coerced, not assumed: every field here comes from the work item, so a
     # truthy non-string (a number, a populated list) would otherwise raise
     # inside re.sub and take the whole wake down with it.
     flat = re.sub(r"\s+", " ", str(value)).strip()
@@ -108,11 +108,11 @@ def append_note(body: str | None, note: str | None) -> str:
 def summarize_media(media: Any, message_id: str | None = None) -> str | None:
     """Renders a message's attachment metadata as a bracketed note.
 
-    Push payloads never include media (ENG-603): an uncaptioned image arrives
-    with a null content field, and a captioned one carries only the caption, so
-    without this note the agent has no way to know an attachment exists. The
-    metadata comes from the get_thread tool. Filenames are sender-controlled,
-    so they are sanitized before they enter the note.
+    A message's text never mentions its attachments: an uncaptioned image has
+    no text at all, and a captioned one carries only the caption, so without
+    this note the agent has no way to know an attachment exists. The metadata
+    comes from the work item's row, or from the get_thread tool. Filenames are
+    sender-controlled, so they are sanitized before they enter the note.
 
     Each descriptor's ``duration`` and ``thumbnail_url`` are left out (a
     thumbnail is only a smaller copy), and so is the server's ``download``
@@ -166,7 +166,7 @@ def sending_files_hint(signed_upload: bool) -> str:
     """The platform hint's paragraph on sending a local file.
 
     ``MEDIA:/path`` (Hermes' own phrasing) is the first way everywhere: the
-    adapter uploads the file itself (FCMFilamentAdapter._send_local_file), so
+    adapter uploads the file itself (FilamentAdapter._send_local_file), so
     it needs no tool and no token. The tool route is named only where the
     server offers ``create_media_upload``, the upload a model's shell can
     complete: the shell never has the agent token the older bearer route
@@ -210,7 +210,7 @@ def wake_signal(
         channel: The room id, which the server assigns and a sender cannot
             forge.
         channel_name: The room's display name. Untrusted.
-        sender: The waking sender's id, from the push payload.
+        sender: The waking sender's id, from the work item.
         sender_name: The sender's display name. Untrusted.
         trigger: What woke the agent, such as "message" or an emoji followed by
             "reaction". Carries reaction.key, so it is untrusted.
@@ -220,9 +220,9 @@ def wake_signal(
             is why it may ride in the trusted header rather than in the event
             data.
         is_direct: Whether the room is a direct message. A direct message has
-            no name of its own: the push names it after the other party, so
-            channel_name is that party's display name and is left out, or the
-            sender's name would appear twice.
+            no name of its own: what names it is the other party, so
+            channel_name, when there is one, is that party's display name and
+            is left out, or the sender's name would appear twice.
 
     Returns:
         The header block, with no trailing newline.
@@ -334,7 +334,7 @@ def control_body(
 
     Args:
         body: The message body, which may be empty or None.
-        sender: The sender's id, from the push payload.
+        sender: The sender's id, from the work item.
         sender_display_name: The sender's display name, or None to fall back to
             the id.
         owner_id: The principal's id from get_self, or None before get_self has

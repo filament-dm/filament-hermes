@@ -16,7 +16,7 @@ agents woke each other in a loop. The invariants pinned here:
 
 Modules are loaded standalone (same pattern as ``test_system_notice_skip``):
 importing the package pulls in the Hermes ``gateway`` package, absent in a bare
-test env, so ``firebase_messaging`` and the gateway modules are stubbed first.
+test env, so the gateway modules are stubbed first.
 """
 
 import asyncio
@@ -31,11 +31,6 @@ _PKG_DIR = Path(__file__).resolve().parent.parent / "hermes_filament_fcm"
 
 
 def _install_stubs() -> None:
-    fb = types.ModuleType("firebase_messaging")
-    fb.FcmPushClient = type("FcmPushClient", (), {})
-    fb.FcmRegisterConfig = type("FcmRegisterConfig", (), {})
-    sys.modules["firebase_messaging"] = fb
-
     agent_pkg = types.ModuleType("agent")
     async_utils = types.ModuleType("agent.async_utils")
     async_utils.safe_schedule_threadsafe = lambda coro, loop, log_message="": None
@@ -89,7 +84,13 @@ def _load_modules():
     pkg = types.ModuleType("hermes_filament_fcm")
     pkg.__path__ = [str(_PKG_DIR)]
     sys.modules["hermes_filament_fcm"] = pkg
-    for name in ("credentials", "fcm_client", "filament_api", "reactive", "adapter"):
+    for name in (
+        "credentials",
+        "poll_transport",
+        "filament_api",
+        "reactive",
+        "adapter",
+    ):
         spec = importlib.util.spec_from_file_location(
             f"hermes_filament_fcm.{name}", _PKG_DIR / f"{name}.py"
         )
@@ -97,13 +98,13 @@ def _load_modules():
         sys.modules[f"hermes_filament_fcm.{name}"] = module
         spec.loader.exec_module(module)
     return (
-        sys.modules["hermes_filament_fcm.fcm_client"],
+        sys.modules["hermes_filament_fcm.poll_transport"],
         sys.modules["hermes_filament_fcm.reactive"],
         sys.modules["hermes_filament_fcm.adapter"],
     )
 
 
-fcm_client, reactive, adapter = _load_modules()
+poll_transport, reactive, adapter = _load_modules()
 
 _HOST = "filament.example"
 _AGENT = f"@d_agent:{_HOST}"
@@ -146,7 +147,7 @@ class _NoopServerConfig:
 
 
 def _make_adapter(tmp: Path, thread: dict | None):
-    a = adapter.FCMFilamentAdapter.__new__(adapter.FCMFilamentAdapter)
+    a = adapter.FilamentAdapter.__new__(adapter.FilamentAdapter)
     a._server_config = _NoopServerConfig()
     a._user_id = _AGENT
     a._owner_id = None
@@ -185,7 +186,7 @@ def _push(
     event_id: str = "$follow_up",
     sender_is_agent: bool | None = None,
 ):
-    return fcm_client.PushMessage(
+    return poll_transport.PushMessage(
         event_id=event_id,
         room_id="!shared",
         room_name="general",
@@ -193,7 +194,6 @@ def _push(
         sender_display_name="Someone",
         body=body,
         is_direct=False,
-        branch_type="channel_message",
         thread_id=thread_id,
         is_mention=is_mention,
         is_everyone_mention=False,
@@ -409,7 +409,7 @@ def test_wake_puts_the_tool_map_on_the_event():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         a, _ = _make_adapter(tmp, None)
-        a._wake = adapter.FCMFilamentAdapter._wake.__get__(a)
+        a._wake = adapter.FilamentAdapter._wake.__get__(a)
         a._instructions_store = reactive.InstructionsStore(tmp / "instructions.md")
         a._server_guide_ready = False
         a._owner_id = "@owner:example.org"

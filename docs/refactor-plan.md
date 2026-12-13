@@ -51,7 +51,7 @@ Each rule is correct and each is invisible in the structure of the code.
 
 ## The refactored pipeline
 
-Every inbound event becomes one `InboundEvent` at the FCM boundary and runs
+Every inbound event becomes one `InboundEvent` at the transport boundary and runs
 through the same six phases.
 Administrative traffic branches off before phase 1 and never enters the
 pipeline.
@@ -118,7 +118,7 @@ guard sat in phase 3 the policy would admit the agent's own reaction and it
 would answer itself in a loop.
 
 The config sync between the two phases is what forces them apart. Merging them
-would mean either syncing on every duplicate push, or reading policy the sync
+would mean either syncing on every duplicate delivery, or reading policy the sync
 has not yet refreshed.
 
 Both functions return a `Drop` to mean dropped and `None` to mean continue, so
@@ -203,7 +203,7 @@ lookup, no history read, no standing instructions read, and no turn.
 ### Trace C: the agent's own reaction, dropped at phase 1
 
 The agent reacts to `$evt1` during trace A, and that reaction arrives back as
-a push.
+a work item.
 
 Phase | Decision
 --- | ---
@@ -301,7 +301,7 @@ Flat modules also match the existing `slash.py`, `timeline.py`, and
 
 Module | Lines | Contents
 --- | --- | ---
-`adapter.py` | ~450 | Connect stages, `send()`, and the FCM callback bridge
+`adapter.py` | ~450 | Connect stages, `send()`, and the poll item bridge
 `turn.py` | ~80 | `run_turn` and drop logging
 `events.py` | ~140 | `InboundEvent`, `Drop`, `DropReason`, `Route`, `Grant`, `TurnPlan`
 `filters.py` | ~90 | Phase 1, `unconditional_filter`

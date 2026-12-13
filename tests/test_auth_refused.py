@@ -19,7 +19,7 @@ _spec = importlib.util.spec_from_file_location(
 _media_send = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_media_send)
 adapter = _media_send.adapter
-_Adapter = adapter.FCMFilamentAdapter
+_Adapter = adapter.FilamentAdapter
 
 
 class _Api:

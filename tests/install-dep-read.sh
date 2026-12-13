@@ -30,7 +30,7 @@ trap 'rm -f "$HARNESS"' EXIT
   printf 'PY=%s\n' "$(printf '%q' "$PY")"
   printf 'CLONE_TMP=%s\n' "$(printf '%q' "$CLONE_TMP")"
   sed -n '/^# BEGIN dep-read/,/^# END dep-read/p' "$ROOT/install.sh"
-  printf 'printf "%%s\\n" ${FCM_DEPS[@]+"${FCM_DEPS[@]}"}\n'
+  printf 'printf "%%s\\n" ${PLUGIN_DEPS[@]+"${PLUGIN_DEPS[@]}"}\n'
 } > "$HARNESS"
 
 if ! grep -q '^# END dep-read' "$HARNESS"; then

@@ -1,7 +1,8 @@
-"""Filament FCM — Hermes gateway adapter via FCM push notifications.
+"""Filament — Hermes gateway adapter for Filament.
 
-Distributed as a pip package with firebase-messaging as a dependency.
-Auto-discovered by Hermes via the ``hermes_agent.plugins`` entry-point.
+Installed as a directory plugin (the repository root's ``plugin.yaml`` and
+``__init__.py``); inbound work arrives by ``poll_work`` long poll, replies and
+tool calls go through Filament's MCP-over-HTTP agents API.
 
 Required environment variable:
   FILAMENT_MCP_TOKEN          — a pre-generated MCP agent token
@@ -30,14 +31,9 @@ from typing import Any
 
 from . import framing, profile_env, timeline, turn_context
 from . import reactive as reactive_mod
-from .adapter import _MAX_MESSAGE_LENGTH, FCMFilamentAdapter
+from .adapter import _MAX_MESSAGE_LENGTH, FilamentAdapter
 from .cli import register_cli
-from .deps import (
-    dep_problem,
-    fork_warning,
-    optional_dep_warnings,
-    vendor_shadow_warnings,
-)
+from .deps import optional_dep_warnings, vendor_shadow_warnings
 from .filament_api import MEDIA_UPLOAD_TOOL, FilamentAPI
 from .media_tool import DOWNLOAD_MEDIA_SCHEMA, make_download_media_handler
 from .observability import bound_context
@@ -54,6 +50,7 @@ from .reactive import (
     capability_denies,
     is_auto_bundle_name,
 )
+from .retired_settings import log_retired_once
 from .server_config import (
     ServerConfigSync,
     derive_tool_health,
@@ -114,10 +111,19 @@ def _resolve_tools(mcp_url: str, mcp_token: str) -> list[dict]:
 # Tools NOT exposed to the LLM.  Each entry documents why the tool is
 # blocked so the decision is auditable and reviewable.
 BLOCKED_TOOLS: dict[str, str] = {
+    "poll_work": (
+        "The adapter's poll loop owns this call.  A poll the model made "
+        "would take work items the loop never sees, and its cursor would "
+        "finish them on the server unanswered."
+    ),
+    "get_wake_url": (
+        "Transport plumbing for agents that wait for work in a shell.  The "
+        "gateway waits for work itself, outside the model."
+    ),
     "register_push_token": (
-        "Harness plumbing.  The adapter registers the FCM push token "
-        "during Stage 3 of connect().  The agent has no FCM token to "
-        "register and no reason to call this."
+        "Harness plumbing for push-delivered agents.  This plugin receives "
+        "work by poll_work and has no push token; the agent has no reason "
+        "to register one."
     ),
     "list_push_tokens": (
         "Harness plumbing.  Operational visibility into push token "
@@ -271,30 +277,17 @@ def _make_tool_handler(
 def check_requirements() -> bool:
     """Called by Hermes to check if this platform can be enabled.
 
-    Requires ``FILAMENT_MCP_TOKEN`` and the firebase-messaging dependency
-    stack. The principal (owner) is auto-discovered from the MCP ``get_self``
-    tool during startup, so ``FILAMENT_CONTROL_USERS`` is optional (for
-    additional senders).
+    Requires ``FILAMENT_MCP_TOKEN``. The principal (owner) is auto-discovered
+    from the MCP ``get_self`` tool during startup, so ``FILAMENT_CONTROL_USERS``
+    is optional (for additional senders).
 
-    The dependency check matters because this plugin ships as a *directory
-    plugin* carrying its deps in its own ``vendor/`` tree, which an ambient copy
-    can outrank (see the root ``__init__.py``). An out-of-range ambient copy, or
-    an incomplete plugin tree, would otherwise crash with a raw ImportError deep
-    in ``connect()``; here it surfaces as an actionable warning and the platform
-    simply stays down until it is resolved.
+    The plugin ships as a *directory plugin* carrying its one non-core
+    dependency (structlog, optional) in its own ``vendor/`` tree; the checks
+    below only warn about it, never keep the platform down.
     """
     if not setting("FILAMENT_MCP_TOKEN"):
         logger.debug("filament-fcm: missing env var: FILAMENT_MCP_TOKEN")
         return False
-    problem = dep_problem()
-    if problem:
-        logger.warning("filament-fcm: dependency check failed — %s", problem)
-        return False
-    # A stock firebase-messaging shadowing our fork starts cleanly and then
-    # never delivers a push, so say so loudly at the one moment someone is
-    # reading the log.
-    if fork := fork_warning():
-        logger.warning("filament-fcm: %s", fork)
     # vendor/ is prepended, so ours wins. Say so when something else supplies
     # the same package — that is the signal to stop vendoring it, and nothing
     # about the path order would ever raise it on its own.
@@ -340,7 +333,7 @@ def interactive_setup() -> None:
 
 def _make_adapter(
     cfg: Any, api: FilamentAPI, server_sync: ServerConfigSync
-) -> FCMFilamentAdapter:
+) -> FilamentAdapter:
     """The platform's adapter, talking to the server and token this profile
     holds now: a multiplexed gateway starts a profile connected after the
     plugin registered without registering it again."""
@@ -348,11 +341,11 @@ def _make_adapter(
         (setting("FILAMENT_MCP_URL") or "").strip() or _DEFAULT_MCP_URL,
         (setting("FILAMENT_MCP_TOKEN") or "").strip(),
     )
-    return FCMFilamentAdapter(cfg, filament_api=api, server_sync=server_sync)
+    return FilamentAdapter(cfg, filament_api=api, server_sync=server_sync)
 
 
 def register(ctx: Any) -> None:
-    """Hermes plugin entry point.  Register the Filament FCM platform.
+    """Hermes plugin entry point.  Register the Filament platform.
 
     Creates a ``FilamentAPI`` instance and passes it to both the adapter
     factory and the tool handler closures.  The adapter calls
@@ -366,6 +359,7 @@ def register(ctx: Any) -> None:
     # First: Hermes scopes this call to the profile being loaded, and nothing
     # after registration is (see profile_env.py).
     profile_env.pin()
+    log_retired_once(setting)
     mcp_url = (setting("FILAMENT_MCP_URL") or "").strip() or _DEFAULT_MCP_URL
     mcp_token = (setting("FILAMENT_MCP_TOKEN") or "").strip()
 
@@ -406,7 +400,7 @@ def register(ctx: Any) -> None:
 
     ctx.register_platform(
         name="filament-fcm",
-        label="Filament (FCM)",
+        label="Filament",
         adapter_factory=lambda cfg: _make_adapter(cfg, api, server_sync),
         check_fn=check_requirements,
         setup_fn=interactive_setup,
