@@ -124,7 +124,8 @@ _SETUP_CLI = _PATH.parent / "setup_cli.py"
 def _relay_disabled_platforms():
     tree = ast.parse(_SETUP_CLI.read_text())
     node = next(
-        n for n in tree.body
+        n
+        for n in tree.body
         if isinstance(n, ast.FunctionDef) and n.name == "_relay_disabled_platforms"
     )
     ns: dict = {}
@@ -138,10 +139,12 @@ def _fake_gateway(monkeypatch, *, with_field=True, platforms=None, fails=False):
         TELEGRAM = "telegram"
 
     if with_field:
+
         @dataclasses.dataclass
         class PlatformConfig:
             disabled_by_relay: bool = False
     else:
+
         @dataclasses.dataclass
         class PlatformConfig:
             enabled: bool = True
@@ -149,6 +152,7 @@ def _fake_gateway(monkeypatch, *, with_field=True, platforms=None, fails=False):
     def load_gateway_config():
         if fails:
             raise RuntimeError("bad config.yaml")
+
         def made(off):
             if with_field:
                 return PlatformConfig(disabled_by_relay=off)
