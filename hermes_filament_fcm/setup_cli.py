@@ -34,6 +34,7 @@ from hermes_cli.setup import (
 )
 
 from .filament_api import FilamentAPI
+from .relay import keep_filament_beside_relay
 
 # PyYAML on the venv-layout Hermes every existing host runs. Hermes on its newer
 # pm-managed layout no longer ships PyYAML and routes all YAML through its own
@@ -531,6 +532,8 @@ def _run_interactive_setup() -> bool | None:
         # Nothing to allow — clear any stale value so it doesn't persist.
         remove_env_value("FILAMENT_CONTROL_USERS")
 
+    _keep_filament_beside_relay()
+
     print()
     print_success(f"Configuration saved to {_find_hermes_home() / '.env'}")
 
@@ -586,6 +589,44 @@ def _persist(token: str, url: str, principal_id: str | None) -> None:
             "Could not determine the principal (owner) from the token. Run "
             "`hermes pairing approve` once, or set FILAMENT_CONTROL_USERS."
         )
+
+    _keep_filament_beside_relay()
+
+
+def _keep_filament_beside_relay() -> None:
+    """Opt this profile out of the relay-exclusive rule when it would switch
+    Filament off and nothing else (see relay.py)."""
+    keep_filament_beside_relay(
+        os.environ,
+        get_env_value,
+        save_env_value,
+        _relay_disabled_platforms,
+        print_info,
+        print_warning,
+        served_by_multiplexer=_served_by_multiplexer(),
+    )
+
+
+def _relay_disabled_platforms() -> list[str] | None:
+    """The platforms Hermes's relay-exclusive rule switches off in this
+    profile's gateway config, or None when this Hermes cannot say."""
+    try:
+        from gateway.config import PlatformConfig, load_gateway_config  # noqa: PLC0415
+    except ImportError:
+        return None
+    # A Hermes that does not record which platforms the relay switched off
+    # cannot tell Filament from the rest.
+    if "disabled_by_relay" not in getattr(PlatformConfig, "__dataclass_fields__", {}):
+        return None
+    try:
+        config = load_gateway_config()
+    except Exception:
+        return None
+    return [
+        str(getattr(platform, "value", platform))
+        for platform, platform_config in config.platforms.items()
+        if getattr(platform_config, "disabled_by_relay", False)
+    ]
 
 
 def token_source(token: str, from_stdin: bool) -> str:
