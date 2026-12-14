@@ -415,7 +415,9 @@ def first_contact_prompt(agent_name: str | None, owner_name: str | None) -> str:
         f"principal{owner}. This is your private chat with them, and they are "
         f"waiting to see you arrive.{named} Reply with one short message of two "
         "to four sentences, in your own voice: say hello and introduce "
-        "yourself by name; say that here they can ask you questions, give you "
+        "yourself by name; say you are connected and finishing your setup, and "
+        "ask them to give you a few minutes; say that here they can ask you "
+        "questions, give you "
         "tasks, or tell you how to behave; name one or two concrete things you "
         "can do for them; and say they can add you to other chats, where you "
         "hold back until they tell you here what they want. No heading, no "
@@ -516,9 +518,10 @@ def first_contact_hello(agent_name: str | None, slash_enabled: bool) -> str:
     rides along because commands are handled before any turn — the one
     place they are certain to be stated correctly is a message the model
     does not write."""
-    name = f", I'm {sanitize_meta(agent_name)}" if agent_name else ""
+    name = f", I'm {sanitize_meta(agent_name)}," if agent_name else "! I'm"
     return (
-        f"Hi{name}! In this Chat you can ask me questions, give me tasks, "
+        f"Hi{name} connected and finishing my setup, give me a few minutes. "
+        "In this Chat you can ask me questions, give me tasks, "
         "or direct my behavior. You may add me to other Chats where I will "
         "limit my responses until you tell me here what you'd like me to "
         "do.\n\n" + command_summary(slash_enabled)
