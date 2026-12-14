@@ -394,7 +394,8 @@ def test_wake_policy_prompt_unhashable_value_is_unrecognized():
 
 def test_first_contact_hello_pinned_with_name():
     assert framing.first_contact_hello("Gnomington", slash_enabled=False) == (
-        "Hi, I'm Gnomington! In this Chat you can ask me questions, give me "
+        "Hi, I'm Gnomington, connected and finishing my setup, give me a few "
+        "minutes. In this Chat you can ask me questions, give me "
         "tasks, or direct my behavior. You may add me to other Chats where I "
         "will limit my responses until you tell me here what you'd like me "
         "to do.\n\n"
@@ -405,7 +406,10 @@ def test_first_contact_hello_pinned_with_name():
 
 def test_first_contact_hello_without_name_drops_the_clause():
     out = framing.first_contact_hello(None, slash_enabled=False)
-    assert out.startswith("Hi! In this Chat you can ask me questions")
+    assert out.startswith(
+        "Hi! I'm connected and finishing my setup, give me a few minutes. "
+        "In this Chat you can ask me questions"
+    )
     assert framing.first_contact_hello("", slash_enabled=False) == out
 
 
